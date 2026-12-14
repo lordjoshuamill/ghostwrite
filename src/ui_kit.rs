@@ -729,9 +729,19 @@ pub fn search_field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> R
 fn field_frame(ui: &mut Ui, margin: Margin, icon: Option<Icon>, add: impl FnOnce(&mut Ui) -> Response) -> Response {
     let p = pal();
     let slot = ui.painter().add(egui::Shape::Noop);
-    let out = egui::Frame::NONE.inner_margin(margin).show(ui, add);
-    let resp = out.inner;
-    let r = out.response.rect;
+    // In a row, a field would stretch to the row's full height, so it gets a
+    // box of the size it had last frame instead.
+    let (resp, r) = if ui.layout().is_horizontal() {
+        let id = ui.id().with(("field", ui.next_auto_id()));
+        let size: Vec2 = ui.ctx().data(|d| d.get_temp(id)).unwrap_or(Vec2::new(220.0, 36.0));
+        let out = ui.allocate_ui_with_layout(size, Layout::top_down(Align::Min), |ui| egui::Frame::NONE.inner_margin(margin).show(ui, add));
+        let r = out.inner.response.rect;
+        ui.ctx().data_mut(|d| d.insert_temp(id, r.size()));
+        (out.inner.inner, r)
+    } else {
+        let out = egui::Frame::NONE.inner_margin(margin).show(ui, add);
+        (out.inner, out.response.rect)
+    };
     let focus = ui.ctx().animate_bool_with_time(resp.id.with("focus"), resp.has_focus(), 0.14);
     let fill = if icon.is_some() { p.control } else { p.field };
     let edge = if icon.is_some() { Color32::TRANSPARENT } else { p.hairline };
