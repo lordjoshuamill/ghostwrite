@@ -115,6 +115,8 @@ fn main() {
         let _ = settings_ui::run(settings_ui::Mode::Installer);
         return;
     }
+    // Clear away the exe an update moved aside, if nothing runs it any more.
+    install::remove_leftovers();
     // Opened by the user (shortcut or Start menu): show the window too.
     let opened_by_user = !has("--background");
     // One background copy at a time.

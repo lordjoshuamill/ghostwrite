@@ -96,6 +96,61 @@ pub fn stop_background() {
     std::thread::sleep(std::time::Duration::from_millis(400));
 }
 
+/// Ends every other process running from the installed exe, such as an open
+/// app window, so the file can be replaced. Returns how many were ended.
+fn stop_installed_copies() -> usize {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, PROCESS_SYNCHRONIZE,
+    };
+    let target = installed_exe().to_string_lossy().to_lowercase();
+    let me = std::process::id();
+    let mut ended = 0;
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return 0 };
+        let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut more = Process32FirstW(snap, &mut e).is_ok();
+        while more {
+            let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+            let name = String::from_utf16_lossy(&e.szExeFile[..len]).to_lowercase();
+            if e.th32ProcessID != me && name == "ghostwrite.exe" {
+                if let Ok(h) = OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+                    false,
+                    e.th32ProcessID,
+                ) {
+                    let mut buf = [0u16; 1024];
+                    let mut n = buf.len() as u32;
+                    let same = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut n).is_ok()
+                        && String::from_utf16_lossy(&buf[..n as usize]).to_lowercase() == target;
+                    if same && TerminateProcess(h, 0).is_ok() {
+                        let _ = WaitForSingleObject(h, 3000);
+                        ended += 1;
+                    }
+                    let _ = CloseHandle(h);
+                }
+            }
+            more = Process32NextW(snap, &mut e).is_ok();
+        }
+        let _ = CloseHandle(snap);
+    }
+    ended
+}
+
+/// Where a running exe is moved so the new one can take its place.
+fn old_exe() -> PathBuf {
+    install_dir().join("ghostwrite.old.exe")
+}
+
+/// Deletes the exe left over from an update, once nothing runs it.
+pub fn remove_leftovers() {
+    let _ = std::fs::remove_file(old_exe());
+}
+
 fn set_reg_str(key: HKEY, name: &str, value: &str) {
     let name = HSTRING::from(name);
     let v: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
@@ -155,7 +210,7 @@ pub fn install(desktop_icon: bool, start_with_windows: bool) -> Result<(), Strin
     let dest = installed_exe();
     let mut last_err = String::new();
     let mut copied = false;
-    for _ in 0..20 {
+    for attempt in 0..8 {
         match std::fs::copy(&src, &dest) {
             Ok(_) => {
                 copied = true;
@@ -163,14 +218,28 @@ pub fn install(desktop_icon: bool, start_with_windows: bool) -> Result<(), Strin
             }
             Err(e) => {
                 last_err = e.to_string();
-                stop_background();
+                if attempt == 0 {
+                    // An open app window, or an old copy that ignores the quit
+                    // message, still holds the file.
+                    let n = stop_installed_copies();
+                    crate::config::log(&format!("update: closed {n} running copies of the old Ghostwrite"));
+                }
+                // Windows lets a running exe be renamed, so move it aside and
+                // put the new one in its place. It's deleted on the next start.
+                let _ = std::fs::remove_file(old_exe());
+                if std::fs::rename(&dest, old_exe()).is_ok() {
+                    if std::fs::copy(&src, &dest).is_ok() {
+                        copied = true;
+                        break;
+                    }
+                }
                 std::thread::sleep(std::time::Duration::from_millis(500));
             }
         }
     }
     if !copied {
         return Err(format!(
-            "the old Ghostwrite is still open ({last_err}). Quit it from its tray icon and try again"
+            "couldn't replace the old Ghostwrite ({last_err}). Restart your PC and run this again"
         ));
     }
 
@@ -218,6 +287,7 @@ pub fn uninstall_flow() {
         return;
     }
     stop_background();
+    stop_installed_copies();
     for link in [desktop_shortcut(), start_menu_shortcut()].into_iter().flatten() {
         let _ = std::fs::remove_file(link);
     }
