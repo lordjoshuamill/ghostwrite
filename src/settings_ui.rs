@@ -199,6 +199,8 @@ struct App {
     hf: Option<Result<Vec<crate::library::HfModel>, String>>,
     hf_for: Option<String>,
     hf_busy: bool,
+    /// Show search results that are too big or not for writing.
+    hf_show_all: bool,
     /// The welcome walkthrough's step, while it's showing.
     welcome: Option<usize>,
     welcome_since: Instant,
@@ -225,7 +227,7 @@ impl App {
             page: match std::env::var("GHOSTWRITE_PAGE").as_deref() {
                 Ok("you") => Page::You,
                 Ok("apps") => Page::Apps,
-                Ok("model") => Page::Model,
+                Ok("model") | Ok("model-hf") => Page::Model,
                 Ok("shortcuts") => Page::Shortcuts,
                 Ok("general") => Page::About,
                 _ => Page::Home,
@@ -271,13 +273,14 @@ impl App {
             welcome_dir: 1.0,
             pull_ctl: None,
             paused: None,
-            lib_source: 0,
+            lib_source: if std::env::var("GHOSTWRITE_PAGE").as_deref() == Ok("model-hf") { 1 } else { 0 },
             lib_query: String::new(),
             lib_sel: 0,
             lib_changed: None,
             hf: None,
             hf_for: None,
             hf_busy: false,
+            hf_show_all: false,
         };
         // Someone new sees the welcome walkthrough first.
         if mode == Mode::Settings && !app.cfg.onboarded && app.welcome.is_none() && std::env::var("GHOSTWRITE_PAGE").is_err() {
@@ -728,6 +731,13 @@ impl App {
         let resp = text_field(ui, edit);
         if accept_all || accept_word {
             resp.request_focus();
+            // Put the cursor after the words just taken, as typing them would.
+            if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), resp.id) {
+                let end = egui::text::CCursor::new(self.try_text.chars().count());
+                state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+                state.store(ui.ctx(), resp.id);
+            }
+            ui.ctx().request_repaint();
         }
         if resp.changed() {
             self.try_changed = Some(Instant::now());
@@ -1085,7 +1095,7 @@ impl App {
                 let kind = if name.contains("base") { "Continues your writing" } else { "Chat model" };
                 let about = format!("{} · {}", human_size(size), kind);
                 let in_use = self.cfg.model == name || self.cfg.model == name.trim_end_matches(":latest");
-                row_icon(ui, Icon::Cube, &name, &about, |ui| {
+                row_lead(ui, Lead::Family(Family::of(&name)), &name, &about, |ui| {
                     if in_use {
                         badge(ui, "In use", p.accent);
                     } else if self.confirm_remove.as_deref() == Some(name.as_str()) {
@@ -1172,13 +1182,16 @@ impl App {
         });
         ui.add_space(10.0);
 
-        // Hugging Face searches wait for a short pause in typing.
-        if self.lib_source == 1 {
-            let q = self.lib_query.trim().to_string();
+        // Hugging Face searches wait for a short pause in typing. With an
+        // empty search box the tab shows the models picked for Ghostwrite.
+        let q_trim = self.lib_query.trim().to_string();
+        if self.lib_source == 1 && !q_trim.is_empty() {
             let due = self.lib_changed.map(|t| t.elapsed() >= Duration::from_millis(400)).unwrap_or(true);
-            if self.hf_for.as_deref() != Some(q.as_str()) && due && !self.hf_busy {
+            if self.hf_for.as_deref() != Some(q_trim.as_str()) && due && !self.hf_busy {
                 self.hf_busy = true;
-                self.hf_for = Some(q.clone());
+                self.hf_for = Some(q_trim.clone());
+                self.hf_show_all = false;
+                let q = q_trim.clone();
                 let tx = self.tx.clone();
                 let ctx2 = ctx.clone();
                 std::thread::spawn(move || {
@@ -1191,50 +1204,91 @@ impl App {
             }
         }
 
-        // The items to list: (name to download, title, subtitle, tags, size or count).
-        let q = self.lib_query.trim().to_lowercase();
-        let mut items: Vec<(String, String, String, Vec<&'static str>, String)> = Vec::new();
+        // What to list, with headings that say who each group is for.
+        use crate::library::Group;
+        let q = q_trim.to_lowercase();
+        let mut items: Vec<LibItem> = Vec::new();
         let mut note: Option<String> = None;
+        let mut hidden = 0usize;
         if self.lib_source == 0 {
             for pick in crate::library::PICKS.iter() {
                 let hay = format!("{} {} {}", pick.name, pick.maker, pick.about).to_lowercase();
                 if q.is_empty() || hay.contains(&q) {
-                    items.push((pick.name.into(), pick.name.into(), format!("{} · {}", pick.maker, pick.about), pick.tags.to_vec(), pick.size.into()));
+                    let mut details = pick.tags.iter().copied().filter(|t| *t != "Recommended").collect::<Vec<_>>();
+                    details.push(pick.size);
+                    items.push(LibItem {
+                        name: pick.name.into(),
+                        title: pick.name.into(),
+                        sub: format!("{} · {}", pick.maker, pick.about),
+                        details: details.join("  ·  "),
+                        recommended: pick.tags.contains(&"Recommended"),
+                        group: Some(pick.group),
+                    });
                 }
             }
             // Any Ollama model name typed in the search can be downloaded too.
-            let typed = self.lib_query.trim();
+            let typed = q_trim.as_str();
             let looks_like_name = !typed.is_empty() && !typed.contains(' ');
             if looks_like_name && !crate::library::allowed(typed) {
                 note = Some("Meta's Llama models aren't offered in Ghostwrite.".into());
-            } else if looks_like_name && !items.iter().any(|i| i.0 == typed) {
-                items.push((typed.to_string(), typed.to_string(), "Download it by this name from the Ollama library.".into(), vec![], String::new()));
+            } else if looks_like_name && !items.iter().any(|i| i.name == typed) {
+                items.push(LibItem {
+                    name: typed.into(),
+                    title: typed.into(),
+                    sub: "Download it by this name from the Ollama library.".into(),
+                    details: String::new(),
+                    recommended: false,
+                    group: None,
+                });
             }
             if items.is_empty() && note.is_none() {
                 note = Some("No picks match. Try Hugging Face for thousands more.".into());
             }
+        } else if q.is_empty() {
+            for p in crate::library::HF_PICKS.iter() {
+                let (author, short) = p.id.split_once('/').unwrap_or(("", p.id));
+                items.push(LibItem {
+                    name: format!("hf.co/{}", p.id),
+                    title: short.trim_end_matches("-GGUF").trim_end_matches("-gguf").to_string(),
+                    sub: format!("{author} · {}", p.about),
+                    details: p.size.into(),
+                    recommended: false,
+                    group: Some(p.group),
+                });
+            }
         } else {
             match &self.hf {
-                _ if self.hf_busy && self.hf.is_none() => note = Some("Searching Hugging Face…".into()),
+                _ if self.hf_busy => note = Some("Searching Hugging Face…".into()),
                 None => note = Some("Searching Hugging Face…".into()),
                 Some(Err(e)) => note = Some(format!("Couldn't search: {e}.")),
                 Some(Ok(list)) => {
                     for m in list {
+                        let fit = crate::library::fit(&m.id);
+                        if fit.unsuitable && !self.hf_show_all {
+                            hidden += 1;
+                            continue;
+                        }
                         let (author, short) = m.id.split_once('/').unwrap_or(("", m.id.as_str()));
-                        items.push((
-                            m.ollama_name(),
-                            short.to_string(),
-                            format!("{author} · {} downloads · {} likes", crate::library::short_count(m.downloads), crate::library::short_count(m.likes)),
-                            vec![],
-                            "GGUF".into(),
-                        ));
+                        items.push(LibItem {
+                            name: m.ollama_name(),
+                            title: short.trim_end_matches("-GGUF").trim_end_matches("-gguf").to_string(),
+                            sub: format!("{author} · {} downloads", crate::library::short_count(m.downloads)),
+                            details: fit.note.clone(),
+                            recommended: false,
+                            group: None,
+                        });
                     }
-                    if items.is_empty() {
-                        note = Some("Nothing found. Try a shorter name.".into());
+                    if items.is_empty() && hidden == 0 {
+                        note = Some("Nothing found. Try a shorter name, like qwen or gemma.".into());
+                    } else if items.is_empty() {
+                        note = Some("Everything found is too big for live suggestions or isn't a writing model.".into());
                     }
                 }
             }
         }
+
+        // Grouped models are listed group by group; the rest keep their order.
+        items.sort_by_key(|i| i.group.map(|g| g as u8).unwrap_or(9));
 
         // Arrow keys move through the list while the search box has focus;
         // Enter downloads or switches to the selected model.
@@ -1257,14 +1311,22 @@ impl App {
         let can_pull = !self.downloading() && self.ollama_up == Some(true);
         let mut pull: Option<String> = None;
         let mut use_model: Option<String> = None;
+        let mut show_all = false;
         group(ui, |ui| {
             if let Some(n) = &note {
                 row(ui, n, "", |_| {});
             }
-            for (k, (name, title, sub, tags, size)) in items.iter().enumerate() {
-                if k > 0 {
+            let mut last_group: Option<Group> = None;
+            for (k, it) in items.iter().enumerate() {
+                if it.group.is_some() && it.group != last_group {
+                    if let Some(g) = it.group {
+                        list_heading(ui, g.title());
+                    }
+                    last_group = it.group;
+                } else if k > 0 {
                     divider(ui);
                 }
+                let name = &it.name;
                 let installed = self.model_installed(name);
                 let in_use = self.cfg.model == *name;
                 let this_pulling = self.pulling.as_ref().map(|x| &x.0 == name && !x.2.starts_with("Failed")).unwrap_or(false);
@@ -1273,7 +1335,7 @@ impl App {
                 let w = ui.available_width();
                 let slot = ui.painter().add(egui::Shape::Noop);
                 let selected = k == self.lib_sel;
-                row_icon(ui, if self.lib_source == 0 { Icon::Cube } else { Icon::Sparkle }, title, sub, |ui| {
+                row_lead(ui, Lead::Family(Family::of(name)), &it.title, &it.sub, |ui| {
                     // The action shows only on the row you're on, as in Raycast;
                     // the other rows stay quiet.
                     if in_use {
@@ -1296,15 +1358,10 @@ impl App {
                             accessory(ui, "Open Ollama to download", p.muted);
                         }
                     }
-                    // Details as one quiet line: "Fast · Tiny · 292 MB".
-                    let mut bits: Vec<&str> = tags.iter().copied().filter(|t| *t != "Recommended").collect();
-                    if !size.is_empty() {
-                        bits.push(size.as_str());
+                    if !it.details.is_empty() {
+                        accessory(ui, &it.details, p.muted);
                     }
-                    if !bits.is_empty() {
-                        accessory(ui, &bits.join("  ·  "), p.muted);
-                    }
-                    if tags.contains(&"Recommended") {
+                    if it.recommended {
                         accessory(ui, "Recommended", p.accent);
                     }
                 });
@@ -1313,12 +1370,12 @@ impl App {
                 if resp.hovered() {
                     self.lib_sel = k;
                 }
-                if k == self.lib_sel {
+                if selected {
                     // A neutral highlight, as in Raycast, instead of a blue block.
                     let tint = if dark() { Color32::from_white_alpha(3) } else { Color32::from_black_alpha(5) };
                     ui.painter().set(slot, egui::Shape::rect_filled(rect.expand2(egui::vec2(10.0, -2.0)), 10.0, tint));
                 }
-                if enter && k == self.lib_sel {
+                if enter && selected {
                     if installed && !in_use {
                         use_model = Some(name.clone());
                     } else if !installed && can_pull {
@@ -1326,7 +1383,26 @@ impl App {
                     }
                 }
             }
+            if hidden > 0 {
+                divider(ui);
+                let what = if hidden == 1 { "1 more result is".to_string() } else { format!("{hidden} more results are") };
+                row(ui, &format!("{what} hidden"), "Too big to suggest as you type, or not made for writing.", |ui| {
+                    if text_button(ui, "Show them").clicked() {
+                        show_all = true;
+                    }
+                });
+            }
         });
+        if show_all {
+            self.hf_show_all = true;
+        }
+        if self.lib_source == 1 && q.is_empty() {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.add_space(6.0);
+                ui.label(small_muted("Picked for Ghostwrite: small writing models that answer fast. Search to see everything else."));
+            });
+        }
         if !items.is_empty() {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -1338,10 +1414,6 @@ impl App {
                 ui.add_space(10.0);
                 ui.label(small_muted("Download or use"));
                 keycap(ui, "Enter");
-                if self.ollama_up == Some(false) {
-                    ui.add_space(8.0);
-                    ui.label(small_muted("· Open Ollama to download models"));
-                }
             });
         }
         if let Some(m) = use_model {
@@ -1771,6 +1843,19 @@ fn human_size(bytes: u64) -> String {
     } else {
         format!("{:.0} MB", mb)
     }
+}
+
+/// One model in the library list.
+struct LibItem {
+    /// The name Ollama downloads it by.
+    name: String,
+    title: String,
+    sub: String,
+    /// Quiet details on the right, like "Fast  ·  398 MB".
+    details: String,
+    recommended: bool,
+    /// The heading it's listed under, if any.
+    group: Option<crate::library::Group>,
 }
 
 // ------------------------------------------------------------------ welcome --

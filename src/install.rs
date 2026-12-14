@@ -305,6 +305,7 @@ pub fn install(desktop_icon: bool, start_with_windows: bool) -> Result<(), Strin
     }
 
     register_uninstall(&dest);
+    refresh_icons();
     system::set_autostart(start_with_windows);
 
     // Remove what the older terminal setup added.
@@ -360,4 +361,21 @@ pub fn uninstall_flow() {
             .spawn();
     }
     system::info_box("Ghostwrite", "Ghostwrite has been removed.");
+}
+
+/// Windows keeps a cache of program icons, so a new app icon can take days to
+/// show on the desktop, the taskbar and the Start menu. This asks Windows to
+/// look again now.
+pub fn refresh_icons() {
+    use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
+    // ie4uinit is part of Windows; "-show" rebuilds the icon cache.
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        let tool = PathBuf::from(root).join("System32").join("ie4uinit.exe");
+        if tool.exists() {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let _ = std::process::Command::new(tool).arg("-show").creation_flags(CREATE_NO_WINDOW).spawn();
+        }
+    }
 }
