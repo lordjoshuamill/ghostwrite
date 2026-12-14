@@ -179,5 +179,74 @@ pub fn version() -> String {
     format!("{} (build {})", env!("CARGO_PKG_VERSION"), env!("GHOSTWRITE_BUILD"))
 }
 
-/// Where new builds are published (GitHub Releases of the private repo; needs your GitHub sign-in).
-pub const RELEASES_URL: &str = "https://github.com/lordjoshuamill/ghostwrite/releases/latest";
+
+// ------------------------------------------------- web-based apps (WebView2) ---
+//
+// WhatsApp, Teams and other apps built on WebView2 only share their text boxes
+// with Windows when accessibility is switched on for them. This browser flag,
+// set for your Windows account, does that for every WebView2 app started after it.
+
+const ENV_KEY: PCWSTR = w!("Environment");
+const WEBVIEW_ARGS: PCWSTR = w!("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS");
+const A11Y_FLAG: &str = "--force-renderer-accessibility";
+
+fn read_webview_args() -> String {
+    unsafe {
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, ENV_KEY, 0, KEY_READ, &mut key).is_err() {
+            return String::new();
+        }
+        let mut buf = vec![0u16; 4096];
+        let mut size = (buf.len() * 2) as u32;
+        let ok = RegQueryValueExW(key, WEBVIEW_ARGS, None, None, Some(buf.as_mut_ptr() as *mut u8), Some(&mut size)).is_ok();
+        let _ = RegCloseKey(key);
+        if !ok {
+            return String::new();
+        }
+        let n = (size as usize / 2).min(buf.len());
+        let s = String::from_utf16_lossy(&buf[..n]);
+        s.trim_end_matches('\0').to_string()
+    }
+}
+
+pub fn web_apps_enabled() -> bool {
+    read_webview_args().split_whitespace().any(|a| a == A11Y_FLAG)
+}
+
+/// Adds or removes the flag, keeping any other flags already set.
+pub fn set_web_apps(on: bool) {
+    let mut args: Vec<String> = read_webview_args()
+        .split_whitespace()
+        .filter(|a| *a != A11Y_FLAG)
+        .map(String::from)
+        .collect();
+    if on {
+        args.push(A11Y_FLAG.to_string());
+    }
+    unsafe {
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, ENV_KEY, 0, KEY_SET_VALUE, &mut key).is_err() {
+            return;
+        }
+        if args.is_empty() {
+            let _ = RegDeleteValueW(key, WEBVIEW_ARGS);
+        } else {
+            let v = wide(&args.join(" "));
+            let bytes = std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2);
+            let _ = RegSetValueExW(key, WEBVIEW_ARGS, 0, REG_SZ, Some(bytes));
+        }
+        let _ = RegCloseKey(key);
+        // Tell Windows the environment changed, so apps opened from now on get it.
+        let env = wide("Environment");
+        let mut result = 0usize;
+        let _ = SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            WPARAM(0),
+            LPARAM(env.as_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            2000,
+            Some(&mut result),
+        );
+    }
+}

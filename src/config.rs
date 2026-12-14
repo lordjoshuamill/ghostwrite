@@ -28,6 +28,14 @@ pub struct Config {
     pub request_timeout_ms: u64,
     /// Lower-case process names (e.g. "keepass.exe") where suggestions never appear.
     pub excluded_apps: Vec<String>,
+    /// Tell the model which app and window the text is in.
+    pub app_context: bool,
+    /// Learn from sentences you finish typing (kept encrypted on this PC). Off unless you turn it on.
+    pub learning: bool,
+    /// A few sentences about you, given with every suggestion.
+    pub about_you: String,
+    /// Notes for single apps, keyed by program name ("whatsapp.exe").
+    pub app_notes: std::collections::BTreeMap<String, String>,
     /// Font used to draw suggestions.
     pub font: String,
 }
@@ -37,13 +45,13 @@ impl Default for Config {
         Config {
             enabled: true,
             ollama_url: "http://127.0.0.1:11434".into(),
-            model: "qwen2.5:1.5b".into(),
-            debounce_ms: 180,
-            context_chars: 1500,
-            min_context_chars: 6,
+            model: "qwen2.5:0.5b-base".into(),
+            debounce_ms: 100,
+            context_chars: 600,
+            min_context_chars: 10,
             max_words: 8,
-            max_tokens: 20,
-            temperature: 0.2,
+            max_tokens: 12,
+            temperature: 0.1,
             request_timeout_ms: 12000,
             excluded_apps: vec![
                 "keepass.exe".into(),
@@ -56,8 +64,23 @@ impl Default for Config {
                 "mstsc.exe".into(),
                 "ghostwrite.exe".into(),
             ],
+            app_context: true,
+            learning: false,
+            about_you: String::new(),
+            app_notes: Default::default(),
             font: "Segoe UI".into(),
         }
+    }
+}
+
+impl Config {
+    /// The note for one app, matched by program name without caring about case.
+    pub fn note_for(&self, app_exe: &str) -> String {
+        self.app_notes
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(app_exe))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -124,6 +147,24 @@ pub fn add_words(n: u64) {
 fn migrate(mut c: Config) -> Config {
     if c.request_timeout_ms <= 4000 {
         c.request_timeout_ms = 12000;
+    }
+    // Shorter context and answers: much faster on PCs without a graphics card.
+    if c.context_chars == 1500 {
+        c.context_chars = 600;
+    }
+    if c.max_tokens == 20 {
+        c.max_tokens = 12;
+    }
+    // Lower randomness and a little more text before suggesting.
+    if (c.temperature - 0.2).abs() < 1e-6 {
+        c.temperature = 0.1;
+    }
+    if c.min_context_chars == 6 {
+        c.min_context_chars = 10;
+    }
+    // Suggestions keep up as you type now, so the pause before one can be shorter.
+    if c.debounce_ms == 180 {
+        c.debounce_ms = 100;
     }
     c
 }

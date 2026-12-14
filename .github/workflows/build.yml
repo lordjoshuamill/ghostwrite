@@ -15,11 +15,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Test text logic
-        shell: pwsh
-        run: |
-          rustc --edition 2021 --test src/text.rs -o text_tests.exe
-          ./text_tests.exe
+      - name: Test suggestion and learning logic
+        run: cargo test --release --target x86_64-pc-windows-msvc
 
       - name: Build
         run: cargo build --release --target x86_64-pc-windows-msvc
@@ -38,23 +35,17 @@ jobs:
           Get-Process ghostwrite -ErrorAction SilentlyContinue | Stop-Process -Force
           Write-Host "Smoke test passed"
 
-      - name: Smoke test the app window
+      # GitHub's Windows machines have no graphics, so a real window can't open there.
+      # Instead, draw every page of the app window and the install window off screen.
+      - name: Check every app page draws
         id: window
         shell: pwsh
         run: |
           $exe = "target/x86_64-pc-windows-msvc/release/ghostwrite.exe"
-          Remove-Item (Join-Path $env:APPDATA "Ghostwrite\ghostwrite.log") -ErrorAction SilentlyContinue
-          $p = Start-Process $exe -ArgumentList "--settings" -PassThru
-          Start-Sleep -Seconds 8
+          $p = Start-Process $exe -ArgumentList "--selftest" -PassThru -Wait
           Get-Content (Join-Path $env:APPDATA "Ghostwrite\ghostwrite.log") -ErrorAction SilentlyContinue | Select-Object -Last 5
-          # A failed start writes "could not start" to the log (and its message box
-          # would also be titled Ghostwrite), so check the log, not just the title.
-          if (Select-String -Path (Join-Path $env:APPDATA "Ghostwrite\ghostwrite.log") -Pattern "app window could not start" -Quiet) { throw "the app window could not start" }
-          $win = Get-Process ghostwrite -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -eq "Ghostwrite" }
-          if (-not $win) { throw "the app window did not open" }
-          Write-Host "Window open in process $($win.Id)"
-          Get-Process ghostwrite -ErrorAction SilentlyContinue | Stop-Process -Force
-          Write-Host "App window smoke test passed"
+          if ($p.ExitCode -ne 0) { throw "the UI self-test failed with code $($p.ExitCode)" }
+          Write-Host "Every page drew"
 
       # Package even when only the window test failed, so the build can still be tried on a real PC.
       - name: Package
@@ -81,4 +72,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = "build-${{ github.run_number }}"
-          gh release create $tag dist/Ghostwrite.zip --title "Ghostwrite build ${{ github.run_number }}" --notes "Download Ghostwrite.zip, open it and double-click Ghostwrite.exe to install or update. Commit ${{ github.sha }}." --latest
+          gh release create $tag dist/Ghostwrite.zip dist/Ghostwrite/Ghostwrite.exe --title "Ghostwrite build ${{ github.run_number }}" --notes "Download Ghostwrite.zip, open it and double-click Ghostwrite.exe to install or update. Commit ${{ github.sha }}." --latest
