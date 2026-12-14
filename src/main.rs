@@ -1,0 +1,582 @@
+//! Ghostwrite (placeholder name): AI autocomplete in any Windows text field.
+//!
+//! Threads:
+//! - main: message loop, keyboard and mouse hooks, the ghost-text overlay, the tray icon.
+//! - worker: UI Automation reads and model requests, so the hooks never block.
+
+#![windows_subsystem = "windows"]
+
+mod config;
+mod llm;
+mod text;
+mod uia;
+
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::{Mutex, OnceLock};
+
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+const WM_APP_ACTIVITY: u32 = WM_APP + 1; // wparam 1 = typing key (schedule a suggestion)
+const WM_APP_SHOW: u32 = WM_APP + 2;
+const WM_APP_ACCEPT_WORD: u32 = WM_APP + 3;
+const WM_APP_ACCEPT_ALL: u32 = WM_APP + 4;
+const WM_APP_DISMISS: u32 = WM_APP + 5;
+const WM_APP_FORCE: u32 = WM_APP + 6;
+const WM_APP_TRAY: u32 = WM_APP + 7;
+
+const TIMER_DEBOUNCE: usize = 1;
+const TIMER_WATCH: usize = 2;
+
+const MENU_TOGGLE: usize = 100;
+const MENU_CONFIG: usize = 101;
+const MENU_QUIT: usize = 102;
+
+/// Tag on our own injected keystrokes so the hook can tell them apart.
+const INJECT_TAG: usize = 0x4757_5254; // "GWRT"
+const SCAN_KEY_ABOVE_TAB: u32 = 0x29;
+
+static OVERLAY: AtomicIsize = AtomicIsize::new(0);
+static VISIBLE: AtomicBool = AtomicBool::new(false);
+static ENABLED: AtomicBool = AtomicBool::new(true);
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+static STATE: OnceLock<Mutex<Shown>> = OnceLock::new();
+static WORKER: OnceLock<Mutex<Sender<u64>>> = OnceLock::new();
+static CFG: OnceLock<config::Config> = OnceLock::new();
+
+#[derive(Default)]
+struct Shown {
+    text: String,
+    anchor: Option<uia::Anchor>,
+    caret_at_show: Option<RECT>,
+    fg_at_show: isize,
+}
+
+fn state() -> std::sync::MutexGuard<'static, Shown> {
+    STATE.get_or_init(|| Mutex::new(Shown::default())).lock().unwrap()
+}
+
+fn overlay() -> HWND {
+    HWND(OVERLAY.load(Ordering::SeqCst) as *mut _)
+}
+
+fn post(msg: u32, wparam: usize) {
+    unsafe {
+        let _ = PostMessageW(overlay(), msg, WPARAM(wparam), LPARAM(0));
+    }
+}
+
+fn main() {
+    let cfg = config::load();
+    CFG.set(cfg.clone()).ok();
+    config::log("ghostwrite starting");
+
+    // Worker thread: owns UI Automation and the model client.
+    let (tx, rx) = channel::<u64>();
+    WORKER.set(Mutex::new(tx)).ok();
+    let wcfg = cfg.clone();
+    std::thread::spawn(move || worker(wcfg, rx));
+
+    unsafe {
+        // Work in real pixels so UI Automation and window positions agree on high-DPI screens.
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+        let class = w!("GhostwriteOverlay");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wndproc),
+            hInstance: hinst,
+            lpszClassName: class,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+            class,
+            w!("Ghostwrite"),
+            WS_POPUP,
+            0,
+            0,
+            10,
+            10,
+            None,
+            None,
+            hinst,
+            None,
+        )
+        .expect("create overlay window");
+        OVERLAY.store(hwnd.0 as isize, Ordering::SeqCst);
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+
+        add_tray(hwnd);
+
+        let kb = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_hook), hinst, 0).expect("keyboard hook");
+        let ms = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), hinst, 0).expect("mouse hook");
+        SetTimer(hwnd, TIMER_WATCH, 150, None);
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        let _ = UnhookWindowsHookEx(kb);
+        let _ = UnhookWindowsHookEx(ms);
+        remove_tray(hwnd);
+    }
+}
+
+// ---------------------------------------------------------------- worker ---
+
+fn worker(cfg: config::Config, rx: std::sync::mpsc::Receiver<u64>) {
+    let reader = match uia::Reader::new() {
+        Ok(r) => r,
+        Err(e) => {
+            config::log(&format!("UI Automation unavailable: {e}"));
+            return;
+        }
+    };
+    let llm = llm::Llm::new(cfg.clone());
+    llm.warm_up();
+
+    // Last prediction, so typing along with a suggestion doesn't call the model again.
+    let mut last_ctx = String::new();
+    let mut last_sugg = String::new();
+
+    while let Ok(mut gen) = rx.recv() {
+        // Only the newest request matters.
+        while let Ok(g) = rx.try_recv() {
+            gen = g;
+        }
+        if gen != GENERATION.load(Ordering::SeqCst) || !ENABLED.load(Ordering::SeqCst) {
+            continue;
+        }
+        let info = match reader.read(cfg.context_chars) {
+            Ok(i) => i,
+            Err(_) => continue,
+        };
+        if cfg.excluded_apps.iter().any(|a| a.eq_ignore_ascii_case(&info.process)) {
+            continue;
+        }
+        if info.before.trim().chars().count() < cfg.min_context_chars {
+            continue;
+        }
+
+        let reused = text::reuse(&last_ctx, &last_sugg, &info.before);
+        let sugg = match reused {
+            Some(s) => s,
+            None => {
+                let Some(s) = llm.complete(&info.before) else { continue };
+                last_ctx = info.before.clone();
+                last_sugg = s.clone();
+                s
+            }
+        };
+        if sugg.is_empty() || gen != GENERATION.load(Ordering::SeqCst) {
+            continue;
+        }
+        {
+            let mut st = state();
+            st.text = sugg;
+            st.anchor = Some(info.anchor);
+            st.caret_at_show = uia::system_caret();
+            st.fg_at_show = unsafe { GetForegroundWindow().0 as isize };
+        }
+        post(WM_APP_SHOW, gen as usize);
+    }
+}
+
+fn request_suggestion() {
+    let gen = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    if let Some(tx) = WORKER.get() {
+        let _ = tx.lock().unwrap().send(gen);
+    }
+}
+
+// ----------------------------------------------------------------- hooks ---
+
+fn key_down(vk: VIRTUAL_KEY) -> bool {
+    unsafe { (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000) != 0 }
+}
+
+fn is_typing_key(vk: u32) -> bool {
+    matches!(vk,
+        0x30..=0x39 | 0x41..=0x5A | 0x60..=0x6F | 0xBA..=0xC0 | 0xDB..=0xDF | 0xE2)
+        || vk == VK_SPACE.0 as u32
+        || vk == VK_BACK.0 as u32
+        || vk == VK_RETURN.0 as u32
+}
+
+fn is_modifier(vk: u32) -> bool {
+    [VK_SHIFT, VK_LSHIFT, VK_RSHIFT, VK_CONTROL, VK_LCONTROL, VK_RCONTROL, VK_MENU, VK_LMENU, VK_RMENU, VK_LWIN, VK_RWIN, VK_CAPITAL]
+        .iter()
+        .any(|k| k.0 as u32 == vk)
+}
+
+unsafe extern "system" fn kb_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+        let down = wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN;
+        let ours = kb.dwExtraInfo == INJECT_TAG;
+        if down && !ours && !is_modifier(kb.vkCode) {
+            let ctrl = key_down(VK_CONTROL);
+            let alt = key_down(VK_MENU);
+            let shift = key_down(VK_SHIFT);
+            let win = key_down(VK_LWIN) || key_down(VK_RWIN);
+            let altgr = ctrl && alt;
+            let vk = kb.vkCode;
+            let above_tab = kb.scanCode == SCAN_KEY_ABOVE_TAB;
+
+            if ENABLED.load(Ordering::SeqCst) {
+                // Ctrl + key above Tab: ask for a suggestion right now.
+                if ctrl && !alt && above_tab {
+                    post(WM_APP_FORCE, 0);
+                    return LRESULT(1);
+                }
+                if VISIBLE.load(Ordering::SeqCst) && !ctrl && !alt && !win {
+                    if vk == VK_TAB.0 as u32 && !shift {
+                        post(WM_APP_ACCEPT_WORD, 0);
+                        return LRESULT(1);
+                    }
+                    if above_tab && !shift {
+                        post(WM_APP_ACCEPT_ALL, 0);
+                        return LRESULT(1);
+                    }
+                    if vk == VK_ESCAPE.0 as u32 {
+                        post(WM_APP_DISMISS, 0);
+                        return LRESULT(1);
+                    }
+                }
+                let typing = is_typing_key(vk) && (!(ctrl || alt || win) || altgr);
+                post(WM_APP_ACTIVITY, typing as usize);
+            }
+        }
+    }
+    CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+}
+
+unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        let m = wparam.0 as u32;
+        if (m == WM_LBUTTONDOWN || m == WM_RBUTTONDOWN || m == WM_MBUTTONDOWN || m == WM_MOUSEWHEEL)
+            && VISIBLE.load(Ordering::SeqCst)
+        {
+            post(WM_APP_DISMISS, 0);
+        }
+    }
+    CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+}
+
+// --------------------------------------------------------------- typing ----
+
+/// Types text into the focused app as Unicode keystrokes.
+fn send_text(text: &str) {
+    let mut inputs: Vec<INPUT> = Vec::new();
+    for unit in text.encode_utf16() {
+        for up in [false, true] {
+            let mut flags = KEYEVENTF_UNICODE;
+            if up {
+                flags |= KEYEVENTF_KEYUP;
+            }
+            inputs.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(0),
+                        wScan: unit,
+                        dwFlags: flags,
+                        time: 0,
+                        dwExtraInfo: INJECT_TAG,
+                    },
+                },
+            });
+        }
+    }
+    unsafe {
+        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+fn hide() {
+    VISIBLE.store(false, Ordering::SeqCst);
+    unsafe {
+        let _ = ShowWindow(overlay(), SW_HIDE);
+    }
+}
+
+fn accept(all: bool) {
+    let text = std::mem::take(&mut state().text);
+    hide();
+    if text.is_empty() {
+        return;
+    }
+    let (insert, rest) = if all { (text.clone(), String::new()) } else { text::next_word(&text) };
+    send_text(&insert);
+    if !rest.trim().is_empty() {
+        // The worker sees the new text, matches it to the old suggestion and
+        // shows the rest at the new caret without calling the model.
+        unsafe {
+            SetTimer(overlay(), TIMER_DEBOUNCE, 80, None);
+        }
+    }
+}
+
+// --------------------------------------------------------------- overlay ---
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_APP_ACTIVITY => {
+            hide();
+            GENERATION.fetch_add(1, Ordering::SeqCst); // cancel anything in flight
+            if wparam.0 == 1 {
+                let ms = CFG.get().map(|c| c.debounce_ms).unwrap_or(180);
+                SetTimer(hwnd, TIMER_DEBOUNCE, ms, None);
+            } else {
+                let _ = KillTimer(hwnd, TIMER_DEBOUNCE);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_DEBOUNCE => {
+            let _ = KillTimer(hwnd, TIMER_DEBOUNCE);
+            request_suggestion();
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_WATCH => {
+            // Hide if the user switched windows or the caret moved some other way.
+            if VISIBLE.load(Ordering::SeqCst) {
+                let st = state();
+                let fg = GetForegroundWindow().0 as isize;
+                let caret = uia::system_caret();
+                let moved = match (st.caret_at_show, caret) {
+                    (Some(a), Some(b)) => a.left != b.left || a.top != b.top,
+                    _ => false,
+                };
+                drop(st);
+                if fg != state().fg_at_show || moved {
+                    hide();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_FORCE => {
+            hide();
+            request_suggestion();
+            LRESULT(0)
+        }
+        WM_APP_SHOW => {
+            if wparam.0 as u64 == GENERATION.load(Ordering::SeqCst) {
+                show(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_APP_ACCEPT_WORD => {
+            accept(false);
+            LRESULT(0)
+        }
+        WM_APP_ACCEPT_ALL => {
+            accept(true);
+            LRESULT(0)
+        }
+        WM_APP_DISMISS => {
+            hide();
+            GENERATION.fetch_add(1, Ordering::SeqCst);
+            LRESULT(0)
+        }
+        WM_APP_TRAY => {
+            let ev = (lparam.0 & 0xFFFF) as u32;
+            if ev == WM_RBUTTONUP || ev == WM_LBUTTONUP {
+                tray_menu(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            paint(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+struct Look {
+    font: HFONT,
+    bg: COLORREF,
+    fg: COLORREF,
+    mirror: bool,
+}
+
+unsafe fn look(anchor: &uia::Anchor) -> Look {
+    let cfg = CFG.get().unwrap();
+    let (line_h, sample, mirror) = match anchor {
+        uia::Anchor::Caret(r) => ((r.bottom - r.top).max(12), POINT { x: r.right + 3, y: (r.top + r.bottom) / 2 }, false),
+        uia::Anchor::Below(_) => (20, POINT { x: 0, y: 0 }, true),
+    };
+    // Match the field's background so the suggestion looks like part of the text.
+    let bg = if mirror {
+        COLORREF(0x00F0F0F0)
+    } else {
+        let dc = GetDC(None);
+        let c = GetPixel(dc, sample.x, sample.y);
+        ReleaseDC(None, dc);
+        if c.0 == 0xFFFF_FFFF { COLORREF(0x00FFFFFF) } else { c }
+    };
+    let (r, g, b) = ((bg.0 & 0xFF) as f32, ((bg.0 >> 8) & 0xFF) as f32, ((bg.0 >> 16) & 0xFF) as f32);
+    let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    let target = if lum > 128.0 { 0.0 } else { 255.0 };
+    let mix = |c: f32| (c + (target - c) * 0.5) as u32;
+    let fg = COLORREF(mix(r) | (mix(g) << 8) | (mix(b) << 16));
+
+    let mut name: Vec<u16> = cfg.font.encode_utf16().collect();
+    name.push(0);
+    let font = CreateFontW(
+        -((line_h as f32 * 0.72) as i32),
+        0, 0, 0,
+        FW_NORMAL.0 as i32,
+        0, 0, 0,
+        DEFAULT_CHARSET.0 as u32,
+        OUT_DEFAULT_PRECIS.0 as u32,
+        CLIP_DEFAULT_PRECIS.0 as u32,
+        ANTIALIASED_QUALITY.0 as u32,
+        (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+        PCWSTR(name.as_ptr()),
+    );
+    Look { font, bg, fg, mirror }
+}
+
+unsafe fn show(hwnd: HWND) {
+    let (text, anchor) = {
+        let st = state();
+        (st.text.clone(), st.anchor)
+    };
+    let Some(anchor) = anchor else { return };
+    if text.is_empty() {
+        return;
+    }
+    let lk = look(&anchor);
+    let dc = GetDC(hwnd);
+    let old = SelectObject(dc, lk.font);
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let mut size = SIZE::default();
+    let _ = GetTextExtentPoint32W(dc, &wide, &mut size);
+    SelectObject(dc, old);
+    ReleaseDC(hwnd, dc);
+    let _ = DeleteObject(lk.font);
+
+    let pad = if lk.mirror { 6 } else { 1 };
+    let (x, y, h) = match anchor {
+        uia::Anchor::Caret(r) => (r.right + 1, r.top, (r.bottom - r.top).max(size.cy)),
+        uia::Anchor::Below(r) => {
+            // Big fields (whole documents) can end off screen; keep the box visible.
+            let screen_h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            let h = size.cy + 2 * pad;
+            (r.left.max(0), (r.bottom + 2).min(screen_h - h - 48), h)
+        }
+    };
+    let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, size.cx + 2 * pad, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    let _ = InvalidateRect(hwnd, None, true);
+    VISIBLE.store(true, Ordering::SeqCst);
+}
+
+unsafe fn paint(hwnd: HWND) {
+    let mut ps = PAINTSTRUCT::default();
+    let dc = BeginPaint(hwnd, &mut ps);
+    let (text, anchor) = {
+        let st = state();
+        (st.text.clone(), st.anchor)
+    };
+    if let Some(anchor) = anchor {
+        let lk = look(&anchor);
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        let brush = CreateSolidBrush(lk.bg);
+        FillRect(dc, &rc, brush);
+        let _ = DeleteObject(brush);
+        if lk.mirror {
+            let pen = CreatePen(PS_SOLID, 1, COLORREF(0x00B0B0B0));
+            let op = SelectObject(dc, pen);
+            let ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+            let _ = Rectangle(dc, rc.left, rc.top, rc.right, rc.bottom);
+            SelectObject(dc, op);
+            SelectObject(dc, ob);
+            let _ = DeleteObject(pen);
+        }
+        let old = SelectObject(dc, lk.font);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, lk.fg);
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        let pad = if lk.mirror { 6 } else { 1 };
+        let mut trc = RECT { left: rc.left + pad, top: rc.top, right: rc.right, bottom: rc.bottom };
+        DrawTextW(dc, &mut wide, &mut trc, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_LEFT);
+        SelectObject(dc, old);
+        let _ = DeleteObject(lk.font);
+    }
+    let _ = EndPaint(hwnd, &ps);
+}
+
+// ------------------------------------------------------------------ tray ---
+
+unsafe fn tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+        uCallbackMessage: WM_APP_TRAY,
+        hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+        ..Default::default()
+    };
+    let tip: Vec<u16> = "Ghostwrite: AI autocomplete".encode_utf16().collect();
+    nid.szTip[..tip.len()].copy_from_slice(&tip);
+    nid
+}
+
+unsafe fn add_tray(hwnd: HWND) {
+    let nid = tray_data(hwnd);
+    let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+}
+
+unsafe fn remove_tray(hwnd: HWND) {
+    let nid = tray_data(hwnd);
+    let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+}
+
+unsafe fn tray_menu(hwnd: HWND) {
+    let Ok(menu) = CreatePopupMenu() else { return };
+    let on = ENABLED.load(Ordering::SeqCst);
+    let flags = if on { MF_STRING | MF_CHECKED } else { MF_STRING };
+    let _ = AppendMenuW(menu, flags, MENU_TOGGLE, w!("Suggestions on"));
+    let _ = AppendMenuW(menu, MF_STRING, MENU_CONFIG, w!("Open settings file"));
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit"));
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let _ = SetForegroundWindow(hwnd);
+    let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, None);
+    let _ = DestroyMenu(menu);
+    match cmd.0 as usize {
+        MENU_TOGGLE => {
+            ENABLED.store(!on, Ordering::SeqCst);
+            hide();
+        }
+        MENU_CONFIG => {
+            let path = config::config_path();
+            let mut p: Vec<u16> = path.to_string_lossy().encode_utf16().collect();
+            p.push(0);
+            ShellExecuteW(None, w!("open"), w!("notepad.exe"), PCWSTR(p.as_ptr()), None, SW_SHOWNORMAL);
+        }
+        MENU_QUIT => {
+            let _ = DestroyWindow(hwnd);
+        }
+        _ => {}
+    }
+}
+

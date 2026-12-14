@@ -1,0 +1,93 @@
+//! Settings, stored as JSON in %APPDATA%\Ghostwrite\config.json.
+//! A default file is written on first run so it can be edited by hand.
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    /// Base URL of the local Ollama server.
+    pub ollama_url: String,
+    /// Any Ollama model tag. Small models keep latency low.
+    pub model: String,
+    /// Milliseconds of no typing before a suggestion is requested.
+    pub debounce_ms: u32,
+    /// How many characters before the caret are sent to the model.
+    pub context_chars: i32,
+    /// No suggestion until the field holds at least this many characters.
+    pub min_context_chars: usize,
+    /// Longest suggestion shown, in words.
+    pub max_words: usize,
+    /// Tokens the model may generate per request.
+    pub max_tokens: u32,
+    pub temperature: f32,
+    /// Give up on a model request after this many milliseconds.
+    pub request_timeout_ms: u64,
+    /// Lower-case process names (e.g. "keepass.exe") where suggestions never appear.
+    pub excluded_apps: Vec<String>,
+    /// Font used to draw suggestions.
+    pub font: String,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            ollama_url: "http://127.0.0.1:11434".into(),
+            model: "qwen2.5:1.5b".into(),
+            debounce_ms: 180,
+            context_chars: 1500,
+            min_context_chars: 6,
+            max_words: 8,
+            max_tokens: 20,
+            temperature: 0.2,
+            request_timeout_ms: 4000,
+            excluded_apps: vec![
+                "keepass.exe".into(),
+                "keepassxc.exe".into(),
+                "1password.exe".into(),
+                "bitwarden.exe".into(),
+                "windowsterminal.exe".into(),
+                "cmd.exe".into(),
+                "powershell.exe".into(),
+                "mstsc.exe".into(),
+                "ghostwrite.exe".into(),
+            ],
+            font: "Segoe UI".into(),
+        }
+    }
+}
+
+pub fn config_path() -> PathBuf {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("Ghostwrite").join("config.json")
+}
+
+pub fn load() -> Config {
+    let path = config_path();
+    match std::fs::read_to_string(&path) {
+        Ok(s) => serde_json::from_str(&s).unwrap_or_else(|e| {
+            log(&format!("config.json could not be parsed ({e}); using defaults"));
+            Config::default()
+        }),
+        Err(_) => {
+            let cfg = Config::default();
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(&path, serde_json::to_string_pretty(&cfg).unwrap());
+            cfg
+        }
+    }
+}
+
+/// Appends a line to %APPDATA%\Ghostwrite\ghostwrite.log (never logs typed text).
+pub fn log(msg: &str) {
+    use std::io::Write;
+    let path = config_path().with_file_name("ghostwrite.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{msg}");
+    }
+}
