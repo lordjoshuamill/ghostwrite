@@ -92,9 +92,25 @@ if ($LASTEXITCODE -ne 0) {
 
 # --- Ghostwrite ----------------------------------------------------------------
 Step "Installing Ghostwrite"
+# Close the old copy and wait for Windows to let go of its file before replacing it.
 Get-Process ghostwrite -ErrorAction SilentlyContinue | Stop-Process -Force
+Get-Process ghostwrite -ErrorAction SilentlyContinue | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-Copy-Item $source $ExePath -Force
+$copied = $false
+for ($i = 0; $i -lt 10 -and -not $copied; $i++) {
+    try {
+        Copy-Item $source $ExePath -Force -ErrorAction Stop
+        $copied = $true
+    } catch {
+        Start-Sleep -Seconds 1
+        Get-Process ghostwrite -ErrorAction SilentlyContinue | Stop-Process -Force
+    }
+}
+if (-not $copied) {
+    Write-Host "Ghostwrite is still running, so it can't be replaced." -ForegroundColor Red
+    Write-Host "Right-click its tray icon and choose Quit (or end ghostwrite.exe in Task Manager), then run setup again." -ForegroundColor Red
+    exit 1
+}
 Say "Copied to $ExePath"
 
 # Point the settings at the chosen model (keeps any other settings you changed).
