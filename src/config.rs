@@ -4,9 +4,11 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// Master switch, also set from the tray menu and the app window.
+    pub enabled: bool,
     /// Base URL of the local Ollama server.
     pub ollama_url: String,
     /// Any Ollama model tag. Small models keep latency low.
@@ -33,6 +35,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
+            enabled: true,
             ollama_url: "http://127.0.0.1:11434".into(),
             model: "qwen2.5:1.5b".into(),
             debounce_ms: 180,
@@ -63,6 +66,58 @@ pub fn config_path() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
     base.join("Ghostwrite").join("config.json")
+}
+
+pub fn exists() -> bool {
+    config_path().exists()
+}
+
+pub fn save(cfg: &Config) {
+    let path = config_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&path, serde_json::to_string_pretty(cfg).unwrap());
+}
+
+/// Words accepted, for the app window.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Stats {
+    /// Days since 1970 (UTC) that `today` counts.
+    pub day: u64,
+    pub today: u64,
+    pub total: u64,
+}
+
+fn stats_path() -> PathBuf {
+    config_path().with_file_name("stats.json")
+}
+
+fn today() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() / 86_400)
+        .unwrap_or(0)
+}
+
+pub fn load_stats() -> Stats {
+    let mut s: Stats = std::fs::read_to_string(stats_path())
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    if s.day != today() {
+        s.day = today();
+        s.today = 0;
+    }
+    s
+}
+
+pub fn add_words(n: u64) {
+    let mut s = load_stats();
+    s.today += n;
+    s.total += n;
+    let _ = std::fs::write(stats_path(), serde_json::to_string(&s).unwrap());
 }
 
 pub fn load() -> Config {

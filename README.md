@@ -58,7 +58,7 @@ keyboard/mouse hooks ──► main thread (message loop, overlay, tray)
 Tab ► types next word (SendInput) ► worker re-shows the rest at the new caret, no model call
 ```
 
-**Tech stack**: Rust with the `windows` crate. One small .exe (under 1 MB), no runtime to install, fast hooks. Cross-compiles from Linux, so it can be built anywhere.
+**Tech stack**: Rust with the `windows` crate, and egui for the app window. One small .exe (about 5 MB), no runtime to install, fast hooks. Cross-compiles from Linux, so it can be built anywhere.
 
 **Model**: `qwen2.5:1.5b` through Ollama by default (Qwen is open-source, from Alibaba; no Meta/Llama). Swap in any Ollama model in settings. Good alternatives: `qwen2.5:0.5b` (faster, for laptops without a GPU), `qwen2.5:3b` (better, slower), `gemma3:1b`, `phi4-mini`. Base (non-chat) models usually continue text more naturally than chat models.
 
@@ -105,6 +105,15 @@ Windows SmartScreen may warn because the exe is unsigned: choose "More info" the
    ```
 2. Run `ghostwrite.exe`. A tray icon appears.
 
+**The app window:** opens on first run, and whenever you click the tray icon or run ghostwrite.exe again. It has:
+- **Home:** on/off switch, checks that Ghostwrite, Ollama and the model are ready (with a Download button), words completed, and a box to try suggestions
+- **Apps:** turn Ghostwrite off in chosen apps (pick from open apps or type a name)
+- **Model:** pick a downloaded model, download recommended Qwen models with progress, and tune wait time, suggestion length and creativity
+- **Shortcuts:** the keys
+- **General:** start with Windows, open the log and settings files, privacy note
+
+![Ghostwrite home screen](docs/app-home.png)
+
 **Using it:** open Notepad, type a sentence, then pause. Grey text appears after the caret.
 - **Tab**: accept the next word
 - **` (key above Tab)**: accept the whole suggestion
@@ -147,6 +156,8 @@ rustc --edition 2021 --test src/text.rs -o text_tests && ./text_tests
 - `src/uia.rs`: UI Automation reads, caret position, password and read-only checks
 - `src/llm.rs`: Ollama client
 - `src/text.rs`: suggestion clean-up, next-word split, reuse while typing along (with tests)
-- `src/config.rs`: settings and log file
+- `src/config.rs`: settings, word stats and log file
+- `src/settings_ui.rs`: the app window (egui), run as `ghostwrite.exe --settings`
+- `src/system.rs`: start with Windows, finding the running app, app list
 - `setup.cmd` / `setup.ps1`: one-step installer
 - `.github/workflows/build.yml`: builds, tests and smoke-runs the exe on a Windows machine for every push

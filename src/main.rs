@@ -8,12 +8,14 @@
 
 mod config;
 mod llm;
+mod settings_ui;
+mod system;
 mod text;
 mod uia;
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -39,6 +41,7 @@ const MENU_TOGGLE: usize = 100;
 const MENU_CONFIG: usize = 101;
 const MENU_QUIT: usize = 102;
 const MENU_LOG: usize = 103;
+const MENU_OPEN: usize = 104;
 
 /// Tag on our own injected keystrokes so the hook can tell them apart.
 const INJECT_TAG: usize = 0x4757_5254; // "GWRT"
@@ -50,7 +53,12 @@ static ENABLED: AtomicBool = AtomicBool::new(true);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 static STATE: OnceLock<Mutex<Shown>> = OnceLock::new();
 static WORKER: OnceLock<Mutex<Sender<u64>>> = OnceLock::new();
-static CFG: OnceLock<config::Config> = OnceLock::new();
+static CFG: OnceLock<RwLock<config::Config>> = OnceLock::new();
+static CFG_VERSION: AtomicU64 = AtomicU64::new(0);
+
+fn cfg() -> config::Config {
+    CFG.get().map(|c| c.read().unwrap().clone()).unwrap_or_default()
+}
 
 #[derive(Default)]
 struct Shown {
@@ -75,9 +83,23 @@ fn post(msg: u32, wparam: usize) {
 }
 
 fn main() {
+    if std::env::args().any(|a| a == "--settings") {
+        let _ = settings_ui::run();
+        return;
+    }
+    // One background copy at a time. Opening the exe again opens the app window.
+    if system::background_running() {
+        system::open_settings();
+        return;
+    }
+    let first_run = !config::exists();
     let cfg = config::load();
-    CFG.set(cfg.clone()).ok();
+    ENABLED.store(cfg.enabled, Ordering::SeqCst);
+    CFG.set(RwLock::new(cfg.clone())).ok();
     config::log("ghostwrite starting");
+    if first_run {
+        system::open_settings();
+    }
 
     // Worker thread: owns UI Automation and the model client.
     let (tx, rx) = channel::<u64>();
@@ -89,7 +111,7 @@ fn main() {
         // Work in real pixels so UI Automation and window positions agree on high-DPI screens.
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
-        let class = w!("GhostwriteOverlay");
+        let class = system::OVERLAY_CLASS;
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wndproc),
             hInstance: hinst,
@@ -101,7 +123,7 @@ fn main() {
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
             class,
-            w!("Ghostwrite"),
+            w!("Ghostwrite overlay"),
             WS_POPUP,
             0,
             0,
@@ -138,7 +160,7 @@ fn main() {
 
 // ---------------------------------------------------------------- worker ---
 
-fn worker(cfg: config::Config, rx: std::sync::mpsc::Receiver<u64>) {
+fn worker(mut cfg: config::Config, rx: std::sync::mpsc::Receiver<u64>) {
     let reader = match uia::Reader::new() {
         Ok(r) => r,
         Err(e) => {
@@ -146,8 +168,9 @@ fn worker(cfg: config::Config, rx: std::sync::mpsc::Receiver<u64>) {
             return;
         }
     };
-    let llm = llm::Llm::new(cfg.clone());
+    let mut llm = llm::Llm::new(cfg.clone());
     llm.warm_up();
+    let mut cfg_version = CFG_VERSION.load(Ordering::SeqCst);
 
     // Last prediction, so typing along with a suggestion doesn't call the model again.
     let mut last_ctx = String::new();
@@ -160,6 +183,18 @@ fn worker(cfg: config::Config, rx: std::sync::mpsc::Receiver<u64>) {
         }
         if gen != GENERATION.load(Ordering::SeqCst) || !ENABLED.load(Ordering::SeqCst) {
             continue;
+        }
+        // Settings changed in the app window: pick them up.
+        let v = CFG_VERSION.load(Ordering::SeqCst);
+        if v != cfg_version {
+            cfg_version = v;
+            let new_cfg = crate::cfg();
+            if new_cfg.model != cfg.model || new_cfg.ollama_url != cfg.ollama_url {
+                last_ctx.clear();
+                last_sugg.clear();
+            }
+            cfg = new_cfg;
+            llm = llm::Llm::new(cfg.clone());
         }
         let started = std::time::Instant::now();
         let info = match reader.read(cfg.context_chars) {
@@ -341,6 +376,7 @@ fn accept(all: bool) {
     }
     let (insert, rest) = if all { (text.clone(), String::new()) } else { text::next_word(&text) };
     send_text(&insert);
+    config::add_words(insert.split_whitespace().count() as u64);
     if !rest.trim().is_empty() {
         // The worker sees the new text, matches it to the old suggestion and
         // shows the rest at the new caret without calling the model.
@@ -358,7 +394,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             hide();
             GENERATION.fetch_add(1, Ordering::SeqCst); // cancel anything in flight
             if wparam.0 == 1 {
-                let ms = CFG.get().map(|c| c.debounce_ms).unwrap_or(180);
+                let ms = cfg().debounce_ms;
                 SetTimer(hwnd, TIMER_DEBOUNCE, ms, None);
             } else {
                 let _ = KillTimer(hwnd, TIMER_DEBOUNCE);
@@ -413,9 +449,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_APP_TRAY => {
             let ev = (lparam.0 & 0xFFFF) as u32;
-            if ev == WM_RBUTTONUP || ev == WM_LBUTTONUP {
+            if ev == WM_LBUTTONUP {
+                system::open_settings();
+            } else if ev == WM_RBUTTONUP {
                 tray_menu(hwnd);
             }
+            LRESULT(0)
+        }
+        system::WM_APP_RELOAD => {
+            let new_cfg = config::load();
+            ENABLED.store(new_cfg.enabled, Ordering::SeqCst);
+            if !new_cfg.enabled {
+                hide();
+            }
+            if let Some(c) = CFG.get() {
+                *c.write().unwrap() = new_cfg;
+            }
+            CFG_VERSION.fetch_add(1, Ordering::SeqCst);
+            config::log("settings reloaded");
             LRESULT(0)
         }
         WM_PAINT => {
@@ -438,7 +489,7 @@ struct Look {
 }
 
 unsafe fn look(anchor: &uia::Anchor) -> Look {
-    let cfg = CFG.get().unwrap();
+    let cfg = cfg();
     let (line_h, sample, mirror) = match anchor {
         uia::Anchor::Caret(r) => ((r.bottom - r.top).max(12), POINT { x: r.right + 3, y: (r.top + r.bottom) / 2 }, false),
         uia::Anchor::Below(_) => (20, POINT { x: 0, y: 0 }, true),
@@ -588,6 +639,8 @@ unsafe fn tray_menu(hwnd: HWND) {
     let Ok(menu) = CreatePopupMenu() else { return };
     let on = ENABLED.load(Ordering::SeqCst);
     let flags = if on { MF_STRING | MF_CHECKED } else { MF_STRING };
+    let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN, w!("Open Ghostwrite"));
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, flags, MENU_TOGGLE, w!("Suggestions on"));
     let _ = AppendMenuW(menu, MF_STRING, MENU_CONFIG, w!("Open settings file"));
     let _ = AppendMenuW(menu, MF_STRING, MENU_LOG, w!("Open log file"));
@@ -599,16 +652,18 @@ unsafe fn tray_menu(hwnd: HWND) {
     let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, None);
     let _ = DestroyMenu(menu);
     match cmd.0 as usize {
+        MENU_OPEN => system::open_settings(),
         MENU_TOGGLE => {
             ENABLED.store(!on, Ordering::SeqCst);
             hide();
+            if let Some(c) = CFG.get() {
+                let mut c = c.write().unwrap();
+                c.enabled = !on;
+                config::save(&c);
+            }
         }
-        MENU_CONFIG | MENU_LOG => {
-            let path = if cmd.0 as usize == MENU_LOG { config::log_path() } else { config::config_path() };
-            let mut p: Vec<u16> = path.to_string_lossy().encode_utf16().collect();
-            p.push(0);
-            ShellExecuteW(None, w!("open"), w!("notepad.exe"), PCWSTR(p.as_ptr()), None, SW_SHOWNORMAL);
-        }
+        MENU_CONFIG => system::open_in_notepad(&config::config_path()),
+        MENU_LOG => system::open_in_notepad(&config::log_path()),
         MENU_QUIT => {
             let _ = DestroyWindow(hwnd);
         }

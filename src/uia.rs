@@ -231,7 +231,7 @@ pub fn system_caret() -> Option<RECT> {
     }
 }
 
-fn process_name(pid: u32) -> String {
+pub fn process_name(pid: u32) -> String {
     unsafe {
         let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
             return String::new();

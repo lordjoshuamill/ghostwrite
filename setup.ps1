@@ -20,7 +20,9 @@ function Step($msg) { Write-Host ""; Write-Host "== $msg" -ForegroundColor Cyan 
 if ($Uninstall) {
     Step "Removing Ghostwrite"
     Get-Process ghostwrite -ErrorAction SilentlyContinue | Stop-Process -Force
-    if (Test-Path $StartupLink) { Remove-Item $StartupLink -Force; Say "Removed from startup." }
+    if (Test-Path $StartupLink) { Remove-Item $StartupLink -Force }
+    Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "Ghostwrite" -ErrorAction SilentlyContinue
+    Say "Removed from startup."
     if (Test-Path $InstallDir) { Remove-Item $InstallDir -Recurse -Force; Say "Removed $InstallDir" }
     Say "Settings in $env:APPDATA\Ghostwrite were kept. Delete that folder too if you want."
     Say "Done."
@@ -108,18 +110,17 @@ if (Test-Path $cfgPath) {
 $cfg | ConvertTo-Json -Depth 5 | Set-Content -Path $cfgPath -Encoding UTF8
 
 $answer = Read-Host "  Start Ghostwrite automatically when you sign in to Windows? (Y/n)"
+$runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+# Older versions of this setup used a Startup-folder shortcut; the app now uses the Run key.
+if (Test-Path $StartupLink) { Remove-Item $StartupLink -Force }
 if ($answer -eq "" -or $answer -match "^[Yy]") {
-    $shell = New-Object -ComObject WScript.Shell
-    $lnk = $shell.CreateShortcut($StartupLink)
-    $lnk.TargetPath = $ExePath
-    $lnk.WorkingDirectory = $InstallDir
-    $lnk.Save()
-    Say "Added to startup."
+    Set-ItemProperty -Path $runKey -Name "Ghostwrite" -Value "`"$ExePath`""
+    Say "Added to startup. You can change this later in Ghostwrite > General."
 }
 
 Step "Starting Ghostwrite"
 Start-Process $ExePath
-Say "Look for its icon in the system tray (click ^ near the clock)."
+Say "The Ghostwrite window opens the first time. Later, click its tray icon (^ near the clock) to open it."
 Say "Try it: open Notepad, type a sentence and pause. Tab takes the next word,"
 Say "the key above Tab takes the whole suggestion, Esc hides it."
 Say "To remove it later, run: setup.cmd uninstall"
