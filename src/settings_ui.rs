@@ -93,18 +93,38 @@ enum Msg {
 }
 
 pub fn run() -> eframe::Result<()> {
+    // Direct3D (via wgpu) works on almost every PC, including virtual machines.
+    // If it can't start, try again in a new process with OpenGL (a window system
+    // can only be started once per process).
+    let use_gl = std::env::args().any(|a| a == "--gl");
+    let renderer = if use_gl { eframe::Renderer::Glow } else { eframe::Renderer::Wgpu };
     let options = eframe::NativeOptions {
+        renderer,
         viewport: egui::ViewportBuilder::default()
             .with_title(system::SETTINGS_TITLE)
             .with_inner_size([860.0, 600.0])
             .with_min_inner_size([720.0, 480.0]),
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         system::SETTINGS_TITLE,
         options,
         Box::new(|cc| Ok(Box::new(App::new(cc)))),
-    )
+    );
+    if let Err(e) = &result {
+        config::log(&format!("app window could not start with {renderer:?}: {e}"));
+        if !use_gl {
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe).args(["--settings", "--gl"]).spawn();
+            }
+        } else {
+            system::error_box(
+                "Ghostwrite",
+                "The Ghostwrite window couldn't open on this PC. Suggestions still work; right-click the tray icon for settings.",
+            );
+        }
+    }
+    result
 }
 
 struct App {

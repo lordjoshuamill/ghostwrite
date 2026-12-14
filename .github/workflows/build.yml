@@ -31,7 +31,8 @@ jobs:
           if ($p.HasExited) { throw "ghostwrite.exe exited early with code $($p.ExitCode)" }
           if (-not (Test-Path $cfg)) { throw "config.json was not created" }
           Get-Content (Join-Path $env:APPDATA "Ghostwrite\ghostwrite.log") -ErrorAction SilentlyContinue
-          Stop-Process -Id $p.Id -Force
+          # The first run also opens the app window; close every copy.
+          Get-Process ghostwrite -ErrorAction SilentlyContinue | Stop-Process -Force
           Write-Host "Smoke test passed"
 
       - name: Smoke test the app window
@@ -40,8 +41,11 @@ jobs:
           $exe = "target/x86_64-pc-windows-msvc/release/ghostwrite.exe"
           $p = Start-Process $exe -ArgumentList "--settings" -PassThru
           Start-Sleep -Seconds 8
-          if ($p.HasExited) { throw "the app window closed early with code $($p.ExitCode)" }
-          Stop-Process -Id $p.Id -Force
+          Get-Content (Join-Path $env:APPDATA "Ghostwrite\ghostwrite.log") -ErrorAction SilentlyContinue | Select-Object -Last 5
+          $win = Get-Process ghostwrite -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -eq "Ghostwrite" }
+          if (-not $win) { throw "the app window did not open" }
+          Write-Host "Window open in process $($win.Id)"
+          Get-Process ghostwrite -ErrorAction SilentlyContinue | Stop-Process -Force
           Write-Host "App window smoke test passed"
 
       - name: Package

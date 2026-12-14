@@ -142,3 +142,12 @@ pub fn running_apps() -> Vec<String> {
     names.dedup();
     names
 }
+
+/// A plain Windows message box, for errors before any window exists.
+pub fn error_box(title: &str, text: &str) {
+    let t = wide(title);
+    let b = wide(text);
+    unsafe {
+        MessageBoxW(None, PCWSTR(b.as_ptr()), PCWSTR(t.as_ptr()), MB_OK | MB_ICONWARNING);
+    }
+}
