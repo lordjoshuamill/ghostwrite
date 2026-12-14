@@ -221,6 +221,9 @@ fn main() {
         let _ = UnhookWindowsHookEx(ms);
         remove_tray(hwnd);
     }
+    // End the whole process now, even if the worker is in the middle of a
+    // request, so nothing is left running after Quit.
+    std::process::exit(0);
 }
 
 // ---------------------------------------------------------------- worker ---
@@ -849,6 +852,13 @@ unsafe fn tray_menu(hwnd: HWND) {
         MENU_CONFIG => system::open_in_notepad(&config::config_path()),
         MENU_LOG => system::open_in_notepad(&config::log_path()),
         MENU_QUIT => {
+            // Quit means everything: hide the tray icon at once, close any open
+            // Ghostwrite window, free the model's memory in Ollama, then exit.
+            hide();
+            remove_tray(hwnd);
+            install::close_other_copies();
+            llm::Llm::new(cfg()).unload();
+            config::log("quit from the tray");
             let _ = DestroyWindow(hwnd);
         }
         _ => {}
