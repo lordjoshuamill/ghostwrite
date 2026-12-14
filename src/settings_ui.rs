@@ -13,11 +13,15 @@ const OK: Color32 = Color32::from_rgb(34, 150, 90);
 const BAD: Color32 = Color32::from_rgb(200, 70, 60);
 const MUTED: Color32 = Color32::from_gray(120);
 
+/// Base models continue your text; chat models tend to answer it, which reads as off topic.
 const RECOMMENDED: [(&str, &str); 3] = [
-    ("qwen2.5:0.5b", "Fastest. Good for laptops without a graphics card. About 400 MB."),
-    ("qwen2.5:1.5b", "Balanced. The default. About 1 GB."),
-    ("qwen2.5:3b", "Best suggestions, slower. Needs a strong PC. About 2 GB."),
+    ("qwen2.5:0.5b-base", "Best for suggestions on most PCs. Continues your writing. Fast. About 400 MB."),
+    ("qwen2.5:1.5b", "Smarter but slower, and a chat model, so suggestions can drift. About 1 GB."),
+    ("qwen2.5:3b", "Strongest, needs a powerful PC. A chat model. About 2 GB."),
 ];
+
+/// The model the app recommends for autocomplete.
+const BEST_MODEL: &str = "qwen2.5:0.5b-base";
 
 const CARD_BORDER: Color32 = Color32::from_gray(226);
 const PAGE_BG: Color32 = Color32::from_rgb(246, 246, 249);
@@ -198,6 +202,8 @@ struct App {
     stats: config::Stats,
 
     pulling: Option<(String, f32, String)>,
+    /// Model to switch to once its download finishes.
+    switch_after_pull: Option<String>,
 
     try_text: String,
     try_changed: Option<Instant>,
@@ -211,26 +217,30 @@ struct App {
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, mode: Mode) -> Self {
+        Self::with_ctx(&cc.egui_ctx, mode)
+    }
+
+    fn with_ctx(ctx: &egui::Context, mode: Mode) -> Self {
         let mut visuals = egui::Visuals::light();
         visuals.selection.bg_fill = ACCENT;
         visuals.hyperlink_color = ACCENT;
         visuals.panel_fill = PAGE_BG;
         visuals.window_fill = Color32::WHITE;
         visuals.extreme_bg_color = Color32::WHITE;
-        cc.egui_ctx.set_visuals(visuals);
-        let mut style = (*cc.egui_ctx.style()).clone();
+        ctx.set_visuals(visuals);
+        let mut style = (*ctx.style()).clone();
         style.spacing.item_spacing = egui::vec2(10.0, 10.0);
         style.spacing.button_padding = egui::vec2(12.0, 6.0);
         for (_, font) in style.text_styles.iter_mut() {
             font.size *= 1.12;
         }
-        cc.egui_ctx.set_style(style);
+        ctx.set_style(style);
 
         let (tx, rx) = channel();
         let cfg = config::load();
         let logo = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-256.png")).ok().map(|i| {
             let img = egui::ColorImage::from_rgba_unmultiplied([i.width as usize, i.height as usize], &i.rgba);
-            cc.egui_ctx.load_texture("logo", img, egui::TextureOptions::LINEAR)
+            ctx.load_texture("logo", img, egui::TextureOptions::LINEAR)
         });
         let app = App {
             mode,
@@ -256,6 +266,7 @@ impl App {
             autostart: system::autostart_enabled(),
             stats: config::load_stats(),
             pulling: None,
+            switch_after_pull: None,
             try_text: String::new(),
             try_changed: None,
             try_requested_for: String::new(),
@@ -348,7 +359,7 @@ impl App {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let llm = crate::llm::Llm::new(cfg);
-            let s = llm.complete(&text);
+            let s = llm.complete(&text, "", "");
             let _ = tx.send(Msg::Suggestion { for_text: text, text: s });
             ctx.request_repaint();
         });
@@ -364,6 +375,10 @@ impl App {
                 Msg::Pull { model, done, status, finished } => {
                     if finished {
                         self.pulling = None;
+                        if !status.starts_with("Failed") && self.switch_after_pull.as_deref() == Some(model.as_str()) {
+                            self.cfg.model = model.clone();
+                            self.switch_after_pull = None;
+                        }
                         self.last_status = Instant::now() - Duration::from_secs(60);
                         if status.starts_with("Failed") {
                             self.pulling = Some((model, 0.0, status));
@@ -460,6 +475,23 @@ impl App {
                 }
             });
             self.pull_progress(ui);
+            if !self.cfg.model.contains("base") && self.ollama_up == Some(true) {
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(format!(
+                        "Tip: {} is a chat model, so suggestions can wander off topic. {BEST_MODEL} is made to continue text.",
+                        self.cfg.model
+                    )).color(MUTED));
+                    if self.model_installed(BEST_MODEL) {
+                        if ui.button("Use it").clicked() {
+                            self.cfg.model = BEST_MODEL.to_string();
+                        }
+                    } else if self.pulling.is_none() && ui.button("Download and use it").clicked() {
+                        self.start_pull(BEST_MODEL, ctx);
+                        self.switch_after_pull = Some(BEST_MODEL.to_string());
+                    }
+                });
+            }
         });
 
         ui.add_space(4.0);
@@ -667,6 +699,7 @@ impl App {
                             .clicked()
                         {
                             self.start_pull(name, ctx);
+                            self.switch_after_pull = Some(name.to_string());
                         }
                     });
                 });
@@ -685,6 +718,9 @@ impl App {
             ui.end_row();
             ui.label("Creativity");
             ui.add(egui::Slider::new(&mut self.cfg.temperature, 0.0..=1.0).fixed_decimals(1));
+            ui.end_row();
+            ui.label("Use the app and window name");
+            ui.checkbox(&mut self.cfg.app_context, "Helps suggestions fit (email, chat, notes). Stays on this PC.");
             ui.end_row();
             ui.label("Ollama address");
             ui.add(egui::TextEdit::singleline(&mut self.cfg.ollama_url).desired_width(260.0));
@@ -842,6 +878,39 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.draw(ctx);
+    }
+}
+
+/// Draws every page of the app window and the install window without opening a
+/// window, so a build machine with no graphics can still check that the UI works.
+/// Run as `ghostwrite.exe --selftest`; the exit code is 0 when every page drew.
+pub fn selftest() -> Result<(), String> {
+    let run = |mode: Mode, pages: &[Page]| -> Result<(), String> {
+        let ctx = egui::Context::default();
+        let mut app = App::with_ctx(&ctx, mode);
+        for &p in pages {
+            app.page = p;
+            for _ in 0..3 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(860.0, 600.0))),
+                    ..Default::default()
+                };
+                let out = ctx.run(input, |c| app.draw(c));
+                if out.shapes.is_empty() {
+                    return Err(format!("page drew nothing ({mode_name})", mode_name = if mode == Mode::Installer { "installer" } else { "settings" }));
+                }
+            }
+        }
+        Ok(())
+    };
+    run(Mode::Settings, &[Page::Home, Page::Apps, Page::Model, Page::Shortcuts, Page::About])?;
+    run(Mode::Installer, &[Page::Home])?;
+    Ok(())
+}
+
+impl App {
+    fn draw(&mut self, ctx: &egui::Context) {
         if self.mode == Mode::Installer {
             self.installer(ctx);
             return;

@@ -87,6 +87,15 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |a: &str| args.iter().any(|x| x == a);
 
+    if has("--selftest") {
+        match settings_ui::selftest() {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                config::log(&format!("self-test failed: {e}"));
+                std::process::exit(1);
+            }
+        }
+    }
     if has("--uninstall") {
         install::uninstall_flow();
         return;
@@ -241,7 +250,7 @@ fn worker(mut cfg: config::Config, rx: std::sync::mpsc::Receiver<u64>) {
         let sugg = match reused {
             Some(s) => s,
             None => {
-                let Some(s) = llm.complete(&info.before) else {
+                let Some(s) = llm.complete(&info.before, &info.process, &info.window_title) else {
                     config::log(&format!("no suggestion: the model returned nothing ({})", info.process));
                     continue;
                 };

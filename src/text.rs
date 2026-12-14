@@ -85,6 +85,101 @@ pub fn next_word(s: &str) -> (String, String) {
     (s[..idx].to_string(), s[idx..].to_string())
 }
 
+/// Builds what the model continues. Base models continue documents, so a short
+/// line saying where the text is being typed steers them toward the right kind of
+/// writing (an email, a chat message, notes) without asking them anything.
+pub fn build_prompt(app_exe: &str, window_title: &str, before: &str, with_context: bool) -> String {
+    if !with_context {
+        return before.to_string();
+    }
+    let app = friendly_app_name(app_exe);
+    let title: String = window_title.chars().take(120).collect();
+    let header = match (app.is_empty(), title.trim().is_empty()) {
+        (true, true) => return before.to_string(),
+        (false, true) => format!("Text typed in {app}:"),
+        (true, false) => format!("Text typed in \"{}\":", title.trim()),
+        (false, false) => format!("Text typed in {app} (\"{}\"):", title.trim()),
+    };
+    format!("{header}\n\n{before}")
+}
+
+/// "chrome.exe" -> "Chrome", "winword.exe" -> "Word".
+pub fn friendly_app_name(exe: &str) -> String {
+    let base = exe.trim_end_matches(".exe").to_lowercase();
+    let known = [
+        ("winword", "Word"), ("outlook", "Outlook"), ("olk", "Outlook"), ("excel", "Excel"),
+        ("powerpnt", "PowerPoint"), ("onenote", "OneNote"), ("chrome", "a web browser"),
+        ("msedge", "a web browser"), ("firefox", "a web browser"), ("brave", "a web browser"),
+        ("dia", "a web browser"), ("arc", "a web browser"), ("slack", "Slack"), ("teams", "Teams"),
+        ("ms-teams", "Teams"), ("whatsapp", "WhatsApp"), ("discord", "Discord"), ("notepad", "Notepad"),
+        ("notion", "Notion"), ("obsidian", "Obsidian"), ("claude", "a chat with an AI assistant"),
+        ("chatgpt", "a chat with an AI assistant"), ("telegram", "Telegram"),
+    ];
+    for (k, v) in known {
+        if base == k {
+            return v.to_string();
+        }
+    }
+    let mut c = base.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+        None => String::new(),
+    }
+}
+
+/// Drops suggestions that would read as nonsense: no words, chat or code
+/// scaffolding, repeating what was just typed, or the same word over and over.
+/// Also ends the suggestion at the end of a sentence.
+pub fn polish(before: &str, suggestion: &str) -> Option<String> {
+    let mut s = suggestion.to_string();
+    if !s.chars().any(|c| c.is_alphanumeric()) {
+        return None;
+    }
+    let lower = s.to_lowercase();
+    for bad in ["<|", "user:", "assistant:", "###", "http", "```", "text typed in", "\u{fffd}"] {
+        if lower.contains(bad) {
+            return None;
+        }
+    }
+    // After a typed space, a suggestion can't start with closing punctuation.
+    if before.ends_with(' ') {
+        s = s.trim_start_matches(|c: char| ",.;:!?)]}".contains(c)).trim_start().to_string();
+    }
+    // Same word three times in a row is a loop.
+    let words: Vec<String> = s.split_whitespace().map(|w| w.to_lowercase()).collect();
+    if words.windows(3).any(|w| w[0] == w[1] && w[1] == w[2]) {
+        return None;
+    }
+    // Copying a phrase the user just wrote isn't a suggestion.
+    if words.len() >= 3 {
+        let tail: String = before.chars().rev().take(300).collect::<Vec<_>>().into_iter().rev().collect();
+        if tail.to_lowercase().contains(s.trim().to_lowercase().as_str()) {
+            return None;
+        }
+    }
+    // Stop at the end of the first sentence (keep its punctuation).
+    let mut end = None;
+    let chars: Vec<(usize, char)> = s.char_indices().collect();
+    for (k, &(i, c)) in chars.iter().enumerate() {
+        if ".!?".contains(c) {
+            let next_is_space = chars.get(k + 1).map(|&(_, n)| n.is_whitespace()).unwrap_or(true);
+            if next_is_space && s[..i].split_whitespace().count() >= 2 {
+                end = Some(i + c.len_utf8());
+                break;
+            }
+        }
+    }
+    if let Some(e) = end {
+        s.truncate(e);
+    }
+    let s = s.trim_end().to_string();
+    if s.trim().is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,6 +219,27 @@ mod tests {
     fn stops_at_newline() {
         assert_eq!(clean("a ", "b c\nd e", 8).unwrap(), "b c");
         assert!(clean("a ", "\nd e", 8).is_none());
+    }
+
+    #[test]
+    fn prompt_has_app_context() {
+        let p = build_prompt("outlook.exe", "Re: Invoice", "Hi Sarah,", true);
+        assert_eq!(p, "Text typed in Outlook (\"Re: Invoice\"):\n\nHi Sarah,");
+        assert_eq!(build_prompt("x.exe", "t", "abc", false), "abc");
+        assert_eq!(friendly_app_name("chrome.exe"), "a web browser");
+        assert_eq!(friendly_app_name("myapp.exe"), "Myapp");
+    }
+
+    #[test]
+    fn polish_filters_and_trims() {
+        assert_eq!(polish("I think ", "we should go. Then we can").as_deref(), Some("we should go."));
+        assert_eq!(polish("Hi ", "..."), None);
+        assert_eq!(polish("Hi ", "User: hello"), None);
+        assert_eq!(polish("Hi ", "the the the end"), None);
+        assert_eq!(polish("We met on Monday and agreed ", "on Monday and agreed").as_deref(), None);
+        assert_eq!(polish("Hello ", ", world").as_deref(), Some("world"));
+        assert_eq!(polish("It costs ", "3.5 dollars").as_deref(), Some("3.5 dollars"));
+        assert_eq!(polish("Thank", "s for the update").as_deref(), Some("s for the update"));
     }
 
     #[test]

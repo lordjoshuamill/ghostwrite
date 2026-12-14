@@ -60,7 +60,7 @@ Tab ► types next word (SendInput) ► worker re-shows the rest at the new care
 
 **Tech stack**: Rust with the `windows` crate, and egui for the app window. One small .exe (about 5 MB), no runtime to install, fast hooks. Cross-compiles from Linux, so it can be built anywhere.
 
-**Model**: `qwen2.5:1.5b` through Ollama by default (Qwen is open-source, from Alibaba; no Meta/Llama). Swap in any Ollama model in settings. Good alternatives: `qwen2.5:0.5b` (faster, for laptops without a GPU), `qwen2.5:3b` (better, slower), `gemma3:1b`, `phi4-mini`. Base (non-chat) models usually continue text more naturally than chat models.
+**Model**: `qwen2.5:0.5b-base` through Ollama by default. Base (non-chat) models continue your text; chat models tend to answer it, which reads as off topic. The prompt starts with one line naming the app and window (e.g. Outlook, "Re: Invoice") so the model writes the right kind of text, and suggestions that are punctuation only, chat scaffolding, loops or echoes of what you just typed are dropped (ideas from the open-source Cotabby and KeyType projects, reimplemented here). Earlier default was `qwen2.5:1.5b` (Qwen is open-source, from Alibaba; no Meta/Llama). Swap in any Ollama model in settings. Good alternatives: `qwen2.5:0.5b` (faster, for laptops without a GPU), `qwen2.5:3b` (better, slower), `gemma3:1b`, `phi4-mini`. Base (non-chat) models usually continue text more naturally than chat models.
 
 **MVP scope (built)**
 - Suggestions in any app with UI Automation text support

@@ -30,6 +30,18 @@ pub struct FieldInfo {
     pub before: String,
     pub anchor: Anchor,
     pub process: String,
+    /// Title of the window being typed in (e.g. an email subject), for context.
+    pub window_title: String,
+}
+
+/// Title of the foreground window.
+pub fn foreground_title() -> String {
+    unsafe {
+        let h = GetForegroundWindow();
+        let mut buf = [0u16; 512];
+        let n = windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(h, &mut buf);
+        String::from_utf16_lossy(&buf[..n.max(0) as usize])
+    }
 }
 
 pub enum Skip {
@@ -122,7 +134,7 @@ impl Reader {
                 Anchor::Below(b)
             };
 
-            Ok(FieldInfo { before, anchor, process })
+            Ok(FieldInfo { before, anchor, process, window_title: foreground_title() })
         }
     }
 }
