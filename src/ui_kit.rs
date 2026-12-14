@@ -37,8 +37,6 @@ pub struct Pal {
     pub switch_on: Color32,
     pub switch_off: Color32,
     pub shadow: Color32,
-    /// Soft colour clouds behind everything.
-    pub blobs: [Color32; 4],
 }
 
 fn rgba(r: u8, g: u8, b: u8, a: f32) -> Color32 {
@@ -70,7 +68,6 @@ pub fn pal() -> Pal {
             switch_on: Color32::from_rgb(48, 209, 88),
             switch_off: Color32::from_rgb(57, 57, 61),
             shadow: Color32::from_black_alpha(70),
-            blobs: [rgba(30, 110, 90, 0.26), rgba(30, 70, 150, 0.30), rgba(100, 50, 140, 0.26), rgba(120, 80, 30, 0.18)],
         }
     } else {
         Pal {
@@ -92,48 +89,66 @@ pub fn pal() -> Pal {
             switch_on: Color32::from_rgb(52, 199, 89),
             switch_off: Color32::from_rgb(229, 229, 234),
             shadow: Color32::from_black_alpha(12),
-            blobs: [rgba(180, 235, 205, 0.75), rgba(185, 215, 250, 0.80), rgba(225, 208, 250, 0.70), rgba(252, 222, 200, 0.65)],
         }
     }
 }
 
 // ----------------------------------------------------------------- backdrop --
 
-/// A soft round cloud of colour that fades to nothing at its edge.
-pub fn blob(painter: &egui::Painter, center: Pos2, radius: f32, color: Color32) {
-    let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(center, color);
-    let rings = [(0.55, color.gamma_multiply(0.5)), (1.0, Color32::TRANSPARENT)];
-    let n = 48;
-    for (r, c) in rings {
-        for i in 0..n {
-            let a = std::f32::consts::TAU * i as f32 / n as f32;
-            mesh.colored_vertex(center + Vec2::new(a.cos(), a.sin()) * radius * r, c);
-        }
-    }
-    let n = n as u32;
-    for i in 0..n {
-        let j = (i + 1) % n;
-        mesh.add_triangle(0, 1 + i, 1 + j);
-        mesh.add_triangle(1 + i, 1 + n + i, 1 + n + j);
-        mesh.add_triangle(1 + i, 1 + n + j, 1 + j);
-    }
-    painter.add(egui::Shape::mesh(mesh));
+/// Paints the window's backdrop: one calm, flat colour. The frosted panels
+/// sit on it like cards. Call before any panel is drawn.
+pub fn paint_backdrop(ctx: &egui::Context) {
+    let painter = ctx.layer_painter(egui::LayerId::background());
+    painter.rect_filled(ctx.screen_rect(), 0.0, pal().bg);
 }
 
-/// Paints the window's backdrop: a calm base colour with pastel clouds, which
-/// the frosted panels let through. Call before any panel is drawn.
-pub fn paint_backdrop(ctx: &egui::Context) {
-    let p = pal();
-    let rect = ctx.screen_rect();
-    let painter = ctx.layer_painter(egui::LayerId::background());
-    painter.rect_filled(rect, 0.0, p.bg);
-    let r = rect.width().max(rect.height()) * 0.55;
-    let at = |x: f32, y: f32| Pos2::new(rect.left() + x * rect.width(), rect.top() + y * rect.height());
-    blob(&painter, at(0.15, 0.20), r, p.blobs[0]);
-    blob(&painter, at(0.85, 0.15), r * 0.9, p.blobs[1]);
-    blob(&painter, at(0.70, 0.85), r, p.blobs[2]);
-    blob(&painter, at(0.10, 0.95), r * 0.8, p.blobs[3]);
+// --------------------------------------------------------------------- logo --
+
+/// The pixel ghost, 12 cells wide and 13 tall.
+const GHOST: [&str; 13] = [
+    "....####....",
+    "..########..",
+    ".##########.",
+    ".##########.",
+    "############",
+    "###..##..###",
+    "###..##..###",
+    "############",
+    "############",
+    "############",
+    "############",
+    "############",
+    "#.##.##.##.#",
+];
+
+/// Draws the Ghostwrite logo (a white pixel ghost on a charcoal tile) in
+/// `rect`, drawn as shapes so it stays sharp at any size.
+pub fn logo(painter: &egui::Painter, rect: Rect) {
+    let size = rect.width().min(rect.height());
+    let tile = Rect::from_center_size(rect.center(), Vec2::splat(size));
+    painter.rect_filled(tile, size * 0.225, Color32::from_rgb(29, 29, 31));
+    if dark() {
+        // A faint edge so the tile doesn't sink into the dark window.
+        painter.rect_stroke(tile, size * 0.225, egui::Stroke::new(1.0_f32, Color32::from_white_alpha(28)), egui::StrokeKind::Inside);
+    }
+    let cell = size * 0.68 / 13.0;
+    let origin = tile.center() - Vec2::new(6.0 * cell, 6.5 * cell);
+    for (y, row) in GHOST.iter().enumerate() {
+        for (x, c) in row.bytes().enumerate() {
+            if c == b'#' {
+                let min = origin + Vec2::new(x as f32 * cell, y as f32 * cell);
+                // A hair of overlap so neighbouring cells don't show seams.
+                painter.rect_filled(Rect::from_min_size(min, Vec2::splat(cell + 0.4)), 0.0, Color32::WHITE);
+            }
+        }
+    }
+}
+
+/// Places the logo in the layout at `size` points.
+pub fn logo_ui(ui: &mut Ui, size: f32) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
+    logo(ui.painter(), rect);
+    resp
 }
 
 // ---------------------------------------------------------- page entrance --

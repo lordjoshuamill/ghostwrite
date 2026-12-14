@@ -139,7 +139,6 @@ pub fn run(mode: Mode) -> eframe::Result<()> {
 
 struct App {
     mode: Mode,
-    logo: Option<egui::TextureHandle>,
     install_state: InstallState,
     want_desktop_icon: bool,
     want_autostart: bool,
@@ -200,13 +199,8 @@ impl App {
         let (tx, rx) = channel();
         let cfg = config::load();
         crate::ui_kit::set_appearance(ctx, &cfg.appearance);
-        let logo = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-256.png")).ok().map(|i| {
-            let img = egui::ColorImage::from_rgba_unmultiplied([i.width as usize, i.height as usize], &i.rgba);
-            ctx.load_texture("logo", img, egui::TextureOptions::LINEAR)
-        });
         let app = App {
             mode,
-            logo,
             install_state: InstallState::Ready,
             want_desktop_icon: true,
             want_autostart: true,
@@ -505,19 +499,14 @@ impl App {
             ui.add_space(12.0);
         }
         let (state, line, col) = self.status_text();
-        // A calm hero, like Slate's: the icon with a soft glow, where things
+        // A calm hero, like Slate's: the logo, where things
         // stand in one line, and the one action that matters.
         let a = ctx.animate_bool_with_time(egui::Id::new("hero-in"), true, 0.4);
         ui.vertical_centered(|ui| {
             ui.add_space(10.0);
-            if let Some(logo) = &self.logo {
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(84.0, 84.0), egui::Sense::hover());
-                let glow = if dark() { Color32::from_rgba_unmultiplied(94, 88, 255, 90) } else { Color32::from_rgba_unmultiplied(94, 88, 230, 70) };
-                crate::ui_kit::blob(ui.painter(), rect.center() + egui::vec2(0.0, 10.0), 70.0, glow);
-                let size = 76.0 + 4.0 * a;
-                let img = egui::Rect::from_center_size(rect.center(), egui::vec2(size, size));
-                egui::Image::new((logo.id(), img.size())).corner_radius(18.0).paint_at(ui, img);
-            }
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(84.0, 84.0), egui::Sense::hover());
+            let size = 76.0 + 4.0 * a;
+            crate::ui_kit::logo(ui.painter(), egui::Rect::from_center_size(rect.center(), egui::vec2(size, size)));
             ui.add_space(10.0);
             let title = match state {
                 "On" => "Ghostwrite is on.",
@@ -1254,9 +1243,7 @@ impl App {
             .frame(egui::Frame::default().fill(Color32::TRANSPARENT).inner_margin(egui::Margin::symmetric(32, 26)))
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
-                    if let Some(logo) = &self.logo {
-                        ui.add(egui::Image::new((logo.id(), egui::vec2(72.0, 72.0))).corner_radius(16.0));
-                    }
+                    crate::ui_kit::logo_ui(ui, 72.0);
                     ui.add_space(8.0);
                     ui.label(display("Ghostwrite", 28.0));
                     ui.label(muted("AI suggestions as you type, in any app.").size(15.0));
@@ -1374,9 +1361,7 @@ impl App {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.add_space(4.0);
-                    if let Some(logo) = &self.logo {
-                        ui.add(egui::Image::new((logo.id(), egui::vec2(30.0, 30.0))).corner_radius(7.0));
-                    }
+                    crate::ui_kit::logo_ui(ui, 30.0);
                     ui.label(strong("Ghostwrite", 17.0));
                 });
                 ui.add_space(18.0);
