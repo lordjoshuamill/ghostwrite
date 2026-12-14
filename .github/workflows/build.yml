@@ -34,6 +34,16 @@ jobs:
           Stop-Process -Id $p.Id -Force
           Write-Host "Smoke test passed"
 
+      - name: Smoke test the app window
+        shell: pwsh
+        run: |
+          $exe = "target/x86_64-pc-windows-msvc/release/ghostwrite.exe"
+          $p = Start-Process $exe -ArgumentList "--settings" -PassThru
+          Start-Sleep -Seconds 8
+          if ($p.HasExited) { throw "the app window closed early with code $($p.ExitCode)" }
+          Stop-Process -Id $p.Id -Force
+          Write-Host "App window smoke test passed"
+
       - name: Package
         shell: pwsh
         run: |
