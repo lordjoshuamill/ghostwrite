@@ -208,12 +208,16 @@ fn worker(mut cfg: config::Config, rx: std::sync::mpsc::Receiver<u64>) {
         if v != cfg_version {
             cfg_version = v;
             let new_cfg = crate::cfg();
-            if new_cfg.model != cfg.model || new_cfg.ollama_url != cfg.ollama_url {
+            let model_changed = new_cfg.model != cfg.model || new_cfg.ollama_url != cfg.ollama_url;
+            if model_changed {
                 last_ctx.clear();
                 last_sugg.clear();
             }
             cfg = new_cfg;
             llm = llm::Llm::new(cfg.clone());
+            if model_changed {
+                llm.warm_up();
+            }
         }
         let started = std::time::Instant::now();
         let info = match reader.read(cfg.context_chars) {

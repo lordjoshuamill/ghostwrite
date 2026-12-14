@@ -44,7 +44,7 @@ impl Default for Config {
             max_words: 8,
             max_tokens: 20,
             temperature: 0.2,
-            request_timeout_ms: 4000,
+            request_timeout_ms: 12000,
             excluded_apps: vec![
                 "keepass.exe".into(),
                 "keepassxc.exe".into(),
@@ -120,13 +120,24 @@ pub fn add_words(n: u64) {
     let _ = std::fs::write(stats_path(), serde_json::to_string(&s).unwrap());
 }
 
+/// Settings saved by older versions may carry values that turned out too tight.
+fn migrate(mut c: Config) -> Config {
+    if c.request_timeout_ms <= 4000 {
+        c.request_timeout_ms = 12000;
+    }
+    c
+}
+
 pub fn load() -> Config {
     let path = config_path();
     match std::fs::read_to_string(&path) {
-        Ok(s) => serde_json::from_str(&s).unwrap_or_else(|e| {
-            log(&format!("config.json could not be parsed ({e}); using defaults"));
-            Config::default()
-        }),
+        // Windows tools often save UTF-8 with a byte-order mark; ignore it.
+        Ok(s) => serde_json::from_str(s.trim_start_matches('\u{feff}'))
+            .map(migrate)
+            .unwrap_or_else(|e| {
+                log(&format!("config.json could not be parsed ({e}); using defaults"));
+                Config::default()
+            }),
         Err(_) => {
             let cfg = Config::default();
             if let Some(dir) = path.parent() {
