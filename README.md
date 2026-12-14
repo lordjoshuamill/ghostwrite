@@ -147,6 +147,7 @@ rustc --edition 2021 --test src/text.rs -o text_tests && ./text_tests
 - `src/uia.rs`: UI Automation reads, caret position, password and read-only checks
 - `src/llm.rs`: Ollama client
 - `src/text.rs`: the prompt, suggestion clean-up, next-word split, reuse while typing along (with tests)
+- `src/spell.rs`: autocorrect with the spell checker built into Windows (ISpellChecker); `text::finished_word` and `text::pick_correction` decide what is safe to fix
 - `src/learn.rs`: which finished sentences learning keeps and which ones fit what you're typing (with tests)
 - `src/memory.rs`: saves learned sentences encrypted with Windows DPAPI
 - `src/config.rs`: settings, word stats and log file

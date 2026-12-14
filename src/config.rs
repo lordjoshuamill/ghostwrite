@@ -32,6 +32,8 @@ pub struct Config {
     pub app_context: bool,
     /// Learn from sentences you finish typing (kept encrypted on this PC). Off unless you turn it on.
     pub learning: bool,
+    /// Fix typos when you finish a word (space, full stop or comma).
+    pub autocorrect: bool,
     /// A few sentences about you, given with every suggestion.
     pub about_you: String,
     /// Notes for single apps, keyed by program name ("whatsapp.exe").
@@ -66,6 +68,7 @@ impl Default for Config {
             ],
             app_context: true,
             learning: false,
+            autocorrect: true,
             about_you: String::new(),
             app_notes: Default::default(),
             font: "Segoe UI".into(),

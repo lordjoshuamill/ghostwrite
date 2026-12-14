@@ -245,6 +245,106 @@ pub fn polish(before: &str, suggestion: &str) -> Option<String> {
     }
 }
 
+// ---------------------------------------------------------- autocorrect ---
+
+/// The word just finished before the caret and what follows it, for text that
+/// ends in a space or punctuation: "I saw teh " -> ("teh", " "). None when the
+/// text doesn't end that way or the word isn't worth checking (too short, has
+/// digits, looks like a name, acronym, address or code).
+pub fn finished_word(before: &str) -> Option<(String, String)> {
+    let tail_len = before
+        .chars()
+        .rev()
+        .take_while(|c| c.is_whitespace() || ".,;:!?".contains(*c))
+        .count();
+    if tail_len == 0 || tail_len > 2 {
+        return None;
+    }
+    let chars: Vec<char> = before.chars().collect();
+    let tail: String = chars[chars.len() - tail_len..].iter().collect();
+    if tail.contains('\n') || !tail.ends_with(' ') && !".,;:!?".contains(tail.chars().last()?) {
+        return None;
+    }
+    let head = &chars[..chars.len() - tail_len];
+    let word_len = head.iter().rev().take_while(|c| c.is_alphabetic() || **c == '\'').count();
+    if word_len < 3 || word_len > 24 {
+        return None;
+    }
+    // Part of something longer, like an email address, link, path or number.
+    if let Some(prev) = head.iter().rev().nth(word_len) {
+        if !prev.is_whitespace() && !"\"(".contains(*prev) {
+            return None;
+        }
+    }
+    let word: String = head[head.len() - word_len..].iter().collect();
+    if word.starts_with('\'') || word.ends_with('\'') {
+        return None;
+    }
+    let upper = word.chars().filter(|c| c.is_uppercase()).count();
+    if upper > 1 {
+        return None; // ACRONYM or CamelCase
+    }
+    if upper == 1 {
+        // A capital mid-sentence is probably a name: leave it alone.
+        let before_word: String = head[..head.len() - word_len].iter().collect();
+        let t = before_word.trim_end();
+        let sentence_start = t.is_empty() || t.ends_with(['.', '!', '?', '\n']);
+        if !sentence_start || !word.chars().next().is_some_and(|c| c.is_uppercase()) {
+            return None;
+        }
+    }
+    Some((word, tail))
+}
+
+/// Edit distance counting a swap of two neighbouring letters as one edit.
+pub fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let (n, m) = (a.len(), b.len());
+    let mut d = vec![vec![0usize; m + 1]; n + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for j in 0..=m {
+        d[0][j] = j;
+    }
+    for i in 1..=n {
+        for j in 1..=m {
+            let cost = if a[i - 1] == b[j - 1] { 0 } else { 1 };
+            d[i][j] = (d[i - 1][j] + 1).min(d[i][j - 1] + 1).min(d[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
+            }
+        }
+    }
+    d[n][m]
+}
+
+/// Picks a safe correction from the spell checker's suggestions: close to what
+/// was typed (one slip for short words, two for longer ones), a single word,
+/// and with the first letter's case kept.
+pub fn pick_correction(word: &str, suggestions: &[String]) -> Option<String> {
+    let lower = word.to_lowercase();
+    let max = if word.chars().count() <= 5 { 1 } else { 2 };
+    let first = suggestions.first()?;
+    if first.contains(' ') || first.contains('-') {
+        return None;
+    }
+    let cand = first.to_lowercase();
+    if cand == lower || edit_distance(&lower, &cand) > max {
+        return None;
+    }
+    let mut out = cand;
+    if word.chars().next().is_some_and(|c| c.is_uppercase()) {
+        let mut c = out.chars();
+        out = match c.next() {
+            Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+            None => out,
+        };
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -329,5 +429,31 @@ mod tests {
         assert_eq!(next_word(" world again"), (" world".into(), " again".into()));
         assert_eq!(next_word("s for"), ("s".into(), " for".into()));
         assert_eq!(next_word("end"), ("end".into(), "".into()));
+    }
+
+    #[test]
+    fn finds_finished_words() {
+        assert_eq!(finished_word("I saw teh "), Some(("teh".into(), " ".into())));
+        assert_eq!(finished_word("Thsi is"), None);
+        assert_eq!(finished_word("Thsi "), Some(("Thsi".into(), " ".into())));
+        assert_eq!(finished_word("we met Kalusha "), None);
+        assert_eq!(finished_word("see NASA "), None);
+        assert_eq!(finished_word("mail me at a@b.com "), None);
+        assert_eq!(finished_word("it's 2pm "), None);
+        assert_eq!(finished_word("ok "), None);
+        assert_eq!(finished_word("recieve, "), Some(("recieve".into(), ", ".into())));
+        assert_eq!(finished_word("visit example.com "), None);
+    }
+
+    #[test]
+    fn picks_close_corrections() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(pick_correction("teh", &s(&["the", "ten"])).as_deref(), Some("the"));
+        assert_eq!(pick_correction("Teh", &s(&["the"])).as_deref(), Some("The"));
+        assert_eq!(pick_correction("recieve", &s(&["receive"])).as_deref(), Some("receive"));
+        assert_eq!(pick_correction("abc", &s(&["xyz"])), None);
+        assert_eq!(pick_correction("alot", &s(&["a lot"])), None);
+        assert_eq!(pick_correction("wierd", &s(&[])), None);
+        assert_eq!(edit_distance("teh", "the"), 1);
     }
 }
