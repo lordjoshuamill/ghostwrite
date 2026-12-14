@@ -43,10 +43,18 @@ pub fn notify_reload() {
     }
 }
 
-/// Starts the background app (this same exe with no arguments).
+/// Starts the background app.
 pub fn start_background() {
     if let Ok(exe) = std::env::current_exe() {
-        let _ = std::process::Command::new(exe).spawn();
+        let _ = std::process::Command::new(exe).arg("--background").spawn();
+    }
+}
+
+/// Opens a web page in the default browser.
+pub fn open_url(url: &str) {
+    let u = wide(url);
+    unsafe {
+        ShellExecuteW(None, w!("open"), PCWSTR(u.as_ptr()), None, None, SW_SHOWNORMAL);
     }
 }
 
@@ -98,8 +106,14 @@ pub fn set_autostart(on: bool) {
             return;
         }
         if on {
-            if let Ok(exe) = std::env::current_exe() {
-                let v = wide(&format!("\"{}\"", exe.to_string_lossy()));
+            // Point at the installed copy, started quietly in the tray.
+            let exe = if crate::install::is_installed() {
+                Ok(crate::install::installed_exe())
+            } else {
+                std::env::current_exe()
+            };
+            if let Ok(exe) = exe {
+                let v = wide(&format!("\"{}\" --background", exe.to_string_lossy()));
                 let bytes = std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2);
                 let _ = RegSetValueExW(key, RUN_VALUE, 0, REG_SZ, Some(bytes));
             }
@@ -149,5 +163,13 @@ pub fn error_box(title: &str, text: &str) {
     let b = wide(text);
     unsafe {
         MessageBoxW(None, PCWSTR(b.as_ptr()), PCWSTR(t.as_ptr()), MB_OK | MB_ICONWARNING);
+    }
+}
+
+pub fn info_box(title: &str, text: &str) {
+    let t = wide(title);
+    let b = wide(text);
+    unsafe {
+        MessageBoxW(None, PCWSTR(b.as_ptr()), PCWSTR(t.as_ptr()), MB_OK | MB_ICONINFORMATION);
     }
 }

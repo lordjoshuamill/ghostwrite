@@ -25,7 +25,7 @@ jobs:
         shell: pwsh
         run: |
           $exe = "target/x86_64-pc-windows-msvc/release/ghostwrite.exe"
-          $p = Start-Process $exe -PassThru
+          $p = Start-Process $exe -ArgumentList "--background" -PassThru
           Start-Sleep -Seconds 8
           $cfg = Join-Path $env:APPDATA "Ghostwrite\config.json"
           if ($p.HasExited) { throw "ghostwrite.exe exited early with code $($p.ExitCode)" }
@@ -59,8 +59,8 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory dist | Out-Null
-          Copy-Item target/x86_64-pc-windows-msvc/release/ghostwrite.exe dist/
-          Copy-Item setup.cmd, setup.ps1, README.md dist/
+          Copy-Item target/x86_64-pc-windows-msvc/release/ghostwrite.exe dist/Ghostwrite.exe
+          Copy-Item README.md dist/
 
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() && steps.window.outcome != 'skipped' }}

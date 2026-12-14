@@ -89,21 +89,11 @@ Tab ► types next word (SendInput) ► worker re-shows the rest at the new care
 
 ## 4. Run it on Windows
 
-**Quick setup:** get the `ghostwrite-windows` download (from the latest "Build for Windows" run on GitHub, under Actions, or from ghostwrite.zip), unzip it, and double-click `setup.cmd`. It:
+1. Download **Ghostwrite.exe** (from the latest "Build for Windows" run on GitHub, under Actions, or from the project folder) and double-click it. Windows SmartScreen may warn because the exe is unsigned: choose "More info" then "Run anyway".
+2. In the install window, choose whether you want a desktop icon and to start with Windows, then click **Install Ghostwrite**. It copies itself to `%LOCALAPPDATA%\Ghostwrite`, adds desktop and Start menu shortcuts, and appears in Windows Settings > Apps.
+3. Open Ghostwrite. If Ollama is missing, the Home page has a **Get Ollama** button; once Ollama runs, a **Download** button gets the model.
 
-1. Installs Ollama with winget if you don't have it (winget shows its own terms to accept)
-2. Downloads the `qwen2.5:1.5b` model (about 1 GB, once)
-3. Copies Ghostwrite to `%LOCALAPPDATA%\Ghostwrite`, asks whether to start it with Windows, and starts it
-
-Windows SmartScreen may warn because the exe is unsigned: choose "More info" then "Run anyway". To remove it later, run `setup.cmd uninstall` from a terminal.
-
-**Manual setup:**
-
-1. Install Ollama for Windows from ollama.com, then in a terminal:
-   ```
-   ollama pull qwen2.5:1.5b
-   ```
-2. Run `ghostwrite.exe`. A tray icon appears.
+To update, download the new Ghostwrite.exe and double-click it: the same window says **Update Ghostwrite**. To uninstall, use Windows Settings > Apps > Ghostwrite, or General > Uninstall in the app.
 
 **The app window:** opens on first run, and whenever you click the tray icon or run ghostwrite.exe again. It has:
 - **Home:** on/off switch, checks that Ghostwrite, Ollama and the model are ready (with a Download button), words completed, and a box to try suggestions
@@ -124,7 +114,7 @@ Settings: tray icon, "Open settings file". Restart Ghostwrite after editing. Fil
 
 ### If no suggestions appear
 
-1. Check the tray (click ^ near the clock) for the Ghostwrite icon. If it's missing, run `%LOCALAPPDATA%\Ghostwrite\ghostwrite.exe`.
+1. Check the tray (click ^ near the clock) for the Ghostwrite icon. If it's missing, open Ghostwrite from the desktop or Start menu.
 2. Right-click the icon and choose **Open log file**. Each pause in typing adds a line that says why a suggestion did or didn't appear (it never records what you typed). Common lines:
    - "did not answer ... Is Ollama running": open Ollama from the Start menu, or run `ollama pull qwen2.5:1.5b`
    - "not a text field: control type ...": that app doesn't expose its text to Windows; send the line so support can be added
@@ -136,7 +126,7 @@ On Windows (with Rust installed from rustup.rs):
 ```
 cargo build --release --target x86_64-pc-windows-msvc
 ```
-Remove `.cargo/config.toml` first, or keep it and install the GNU toolchain. The exe lands in `target\...\release\ghostwrite.exe`.
+Remove `.cargo/config.toml` first, or keep it and install the GNU toolchain. The exe lands in `target\...\release\ghostwrite.exe`. Run it with `--background` to skip the install window while developing.
 
 On Linux (what was used here):
 ```
@@ -159,5 +149,6 @@ rustc --edition 2021 --test src/text.rs -o text_tests && ./text_tests
 - `src/config.rs`: settings, word stats and log file
 - `src/settings_ui.rs`: the app window (egui), run as `ghostwrite.exe --settings`
 - `src/system.rs`: start with Windows, finding the running app, app list
-- `setup.cmd` / `setup.ps1`: one-step installer
+- `src/install.rs`: install, update and uninstall (shortcuts, Settings > Apps entry)
+- `assets/`: the app icon
 - `.github/workflows/build.yml`: builds, tests and smoke-runs the exe on a Windows machine for every push

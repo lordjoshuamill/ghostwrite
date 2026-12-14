@@ -92,11 +92,24 @@ enum Msg {
     Suggestion { for_text: String, text: Option<String> },
 }
 
-pub fn run() -> eframe::Result<()> {
+#[derive(PartialEq, Clone, Copy)]
+pub enum Mode {
+    Settings,
+    Installer,
+}
+
+enum InstallState {
+    Ready,
+    Done,
+    Failed(String),
+}
+
+pub fn run(mode: Mode) -> eframe::Result<()> {
     // Direct3D (via wgpu) works on almost every PC, including virtual machines.
     // If it can't start, try again in a new process with OpenGL (a window system
     // can only be started once per process).
     let use_gl = std::env::args().any(|a| a == "--gl");
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-256.png")).ok();
     let renderer = if use_gl { eframe::Renderer::Glow } else { eframe::Renderer::Wgpu };
     // Pick the best graphics adapter, but accept Windows' built-in software one
     // (WARP) too, so the window opens even without a graphics driver.
@@ -124,22 +137,36 @@ pub fn run() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         renderer,
         wgpu_options,
-        viewport: egui::ViewportBuilder::default()
-            .with_title(system::SETTINGS_TITLE)
-            .with_inner_size([860.0, 600.0])
-            .with_min_inner_size([720.0, 480.0]),
+        viewport: {
+            let v = egui::ViewportBuilder::default();
+            let v = match mode {
+                Mode::Settings => v
+                    .with_title(system::SETTINGS_TITLE)
+                    .with_inner_size([860.0, 600.0])
+                    .with_min_inner_size([720.0, 480.0]),
+                Mode::Installer => v
+                    .with_title("Install Ghostwrite")
+                    .with_inner_size([520.0, 440.0])
+                    .with_resizable(false),
+            };
+            match icon {
+                Some(i) => v.with_icon(std::sync::Arc::new(i)),
+                None => v,
+            }
+        },
         ..Default::default()
     };
     let result = eframe::run_native(
-        system::SETTINGS_TITLE,
+        if mode == Mode::Installer { "Install Ghostwrite" } else { system::SETTINGS_TITLE },
         options,
-        Box::new(|cc| Ok(Box::new(App::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(App::new(cc, mode)))),
     );
     if let Err(e) = &result {
         config::log(&format!("app window could not start with {renderer:?}: {e}"));
         if !use_gl {
             if let Ok(exe) = std::env::current_exe() {
-                let _ = std::process::Command::new(exe).args(["--settings", "--gl"]).spawn();
+                let first = if mode == Mode::Installer { "--install-window" } else { "--settings" };
+                let _ = std::process::Command::new(exe).args([first, "--gl"]).spawn();
             }
         } else {
             system::error_box(
@@ -152,6 +179,11 @@ pub fn run() -> eframe::Result<()> {
 }
 
 struct App {
+    mode: Mode,
+    logo: Option<egui::TextureHandle>,
+    install_state: InstallState,
+    want_desktop_icon: bool,
+    want_autostart: bool,
     page: Page,
     cfg: Config,
     saved: Config,
@@ -178,7 +210,7 @@ struct App {
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, mode: Mode) -> Self {
         let mut visuals = egui::Visuals::light();
         visuals.selection.bg_fill = ACCENT;
         visuals.hyperlink_color = ACCENT;
@@ -196,7 +228,16 @@ impl App {
 
         let (tx, rx) = channel();
         let cfg = config::load();
+        let logo = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-256.png")).ok().map(|i| {
+            let img = egui::ColorImage::from_rgba_unmultiplied([i.width as usize, i.height as usize], &i.rgba);
+            cc.egui_ctx.load_texture("logo", img, egui::TextureOptions::LINEAR)
+        });
         let app = App {
+            mode,
+            logo,
+            install_state: InstallState::Ready,
+            want_desktop_icon: true,
+            want_autostart: true,
             page: match std::env::var("GHOSTWRITE_PAGE").as_deref() {
                 Ok("apps") => Page::Apps,
                 Ok("model") => Page::Model,
@@ -400,7 +441,14 @@ impl App {
                 });
             };
             check(ui, Some(self.running), "Ghostwrite is running in the background", "Ghostwrite isn't running");
-            check(ui, self.ollama_up, "Ollama is running", "Ollama isn't answering. Open Ollama from the Start menu.");
+            ui.horizontal(|ui| {
+                check(ui, self.ollama_up, "Ollama is running", "Ollama isn't running.");
+                if self.ollama_up == Some(false) {
+                    if ui.button("Get Ollama").on_hover_text("Opens ollama.com/download. If it's installed, open Ollama from the Start menu instead.").clicked() {
+                        system::open_url("https://ollama.com/download");
+                    }
+                }
+            });
             let model = self.cfg.model.clone();
             let has_model = self.ollama_up.map(|up| up && self.model_installed(&model));
             ui.horizontal(|ui| {
@@ -693,12 +741,93 @@ impl App {
             ui.label("Ghostwrite reads the text box you are typing in, sends it to Ollama on this PC, and shows the reply. It has no account, no cloud and no tracking. Password boxes are skipped.");
         });
         ui.add_space(6.0);
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Uninstall").size(16.0).strong());
+                    ui.label(RichText::new("Removes Ghostwrite and its shortcuts. You can also do this in Windows Settings > Apps.").color(MUTED));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Uninstall…").clicked() {
+                        let exe = crate::install::installed_exe();
+                        let exe = if exe.exists() { exe } else { std::env::current_exe().unwrap_or(exe) };
+                        let _ = std::process::Command::new(exe).arg("--uninstall").spawn();
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                });
+            });
+        });
+        ui.add_space(6.0);
         ui.label(RichText::new(format!("Ghostwrite {} (working name). Prototype.", env!("CARGO_PKG_VERSION"))).color(MUTED));
+    }
+}
+
+impl App {
+    fn installer(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::default().fill(PAGE_BG).inner_margin(egui::Margin::symmetric(28, 22)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(logo) = &self.logo {
+                        ui.add(egui::Image::new((logo.id(), egui::vec2(56.0, 56.0))));
+                    }
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("Ghostwrite").size(28.0).strong());
+                        ui.label(RichText::new("AI suggestions as you type, in any app.").color(MUTED));
+                    });
+                });
+                ui.add_space(10.0);
+                let updating = crate::install::is_installed();
+                match &self.install_state {
+                    InstallState::Ready | InstallState::Failed(_) => {
+                        card(ui, |ui| {
+                            toggle_row(ui, "Desktop icon", "Add Ghostwrite to your desktop.", &mut self.want_desktop_icon);
+                            ui.separator();
+                            toggle_row(ui, "Start with Windows", "Run quietly in the tray when you sign in.", &mut self.want_autostart);
+                        });
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("Suggestions come from Ollama on this PC. Ghostwrite will help you set it up if it's missing.").color(MUTED));
+                        if let InstallState::Failed(e) = &self.install_state {
+                            ui.label(RichText::new(format!("Couldn't install: {e}")).color(BAD));
+                        }
+                        ui.add_space(8.0);
+                        let label = if updating { "Update Ghostwrite" } else { "Install Ghostwrite" };
+                        let btn = egui::Button::new(RichText::new(label).size(17.0).color(Color32::WHITE))
+                            .fill(ACCENT)
+                            .min_size(egui::vec2(ui.available_width(), 44.0));
+                        if ui.add(btn).clicked() {
+                            ctx.set_cursor_icon(egui::CursorIcon::Wait);
+                            self.install_state = match crate::install::install(self.want_desktop_icon, self.want_autostart) {
+                                Ok(()) => InstallState::Done,
+                                Err(e) => InstallState::Failed(e),
+                            };
+                        }
+                    }
+                    InstallState::Done => {
+                        card(ui, |ui| {
+                            ui.label(RichText::new("✔ Ghostwrite is installed and running").size(17.0).color(OK));
+                            ui.label("Find it on your desktop, in the Start menu, or in the tray near the clock.");
+                        });
+                        ui.add_space(8.0);
+                        let btn = egui::Button::new(RichText::new("Open Ghostwrite").size(17.0).color(Color32::WHITE))
+                            .fill(ACCENT)
+                            .min_size(egui::vec2(ui.available_width(), 44.0));
+                        if ui.add(btn).clicked() {
+                            let _ = std::process::Command::new(crate::install::installed_exe()).arg("--settings").spawn();
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    }
+                }
+            });
     }
 }
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.mode == Mode::Installer {
+            self.installer(ctx);
+            return;
+        }
         self.handle_messages();
         self.refresh_status(ctx);
         ctx.request_repaint_after(Duration::from_secs(3));
@@ -709,7 +838,12 @@ impl eframe::App for App {
             .frame(egui::Frame::default().fill(NAV_BG).inner_margin(egui::Margin::symmetric(12, 10)))
             .show(ctx, |ui| {
                 ui.add_space(14.0);
-                ui.label(RichText::new("  Ghostwrite").size(20.0).strong().color(ACCENT));
+                ui.horizontal(|ui| {
+                    if let Some(logo) = &self.logo {
+                        ui.add(egui::Image::new((logo.id(), egui::vec2(28.0, 28.0))));
+                    }
+                    ui.label(RichText::new("Ghostwrite").size(20.0).strong().color(ACCENT));
+                });
                 ui.add_space(14.0);
                 for (p, icon, label) in [
                     (Page::Home, "🏠", "Home"),

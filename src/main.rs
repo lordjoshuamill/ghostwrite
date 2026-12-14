@@ -7,6 +7,7 @@
 #![windows_subsystem = "windows"]
 
 mod config;
+mod install;
 mod llm;
 mod settings_ui;
 mod system;
@@ -83,11 +84,29 @@ fn post(msg: u32, wparam: usize) {
 }
 
 fn main() {
-    if std::env::args().any(|a| a == "--settings") {
-        let _ = settings_ui::run();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let has = |a: &str| args.iter().any(|x| x == a);
+
+    if has("--uninstall") {
+        install::uninstall_flow();
         return;
     }
-    // One background copy at a time. Opening the exe again opens the app window.
+    if has("--settings") {
+        let _ = settings_ui::run(settings_ui::Mode::Settings);
+        return;
+    }
+    if has("--install-window") {
+        let _ = settings_ui::run(settings_ui::Mode::Installer);
+        return;
+    }
+    // A downloaded copy that isn't installed yet opens the install window.
+    if !has("--background") && !install::running_from_install() {
+        let _ = settings_ui::run(settings_ui::Mode::Installer);
+        return;
+    }
+    // Opened by the user (shortcut or Start menu): show the window too.
+    let opened_by_user = !has("--background");
+    // One background copy at a time.
     if system::background_running() {
         system::open_settings();
         return;
@@ -97,7 +116,7 @@ fn main() {
     ENABLED.store(cfg.enabled, Ordering::SeqCst);
     CFG.set(RwLock::new(cfg.clone())).ok();
     config::log("ghostwrite starting");
-    if first_run {
+    if first_run || opened_by_user {
         system::open_settings();
     }
 
@@ -456,6 +475,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
+        install::WM_APP_QUIT => {
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
         system::WM_APP_RELOAD => {
             let new_cfg = config::load();
             ENABLED.store(new_cfg.enabled, Ordering::SeqCst);
@@ -605,7 +628,10 @@ unsafe fn tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
         uID: 1,
         uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
         uCallbackMessage: WM_APP_TRAY,
-        hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+        // Icon 1 is the Ghostwrite icon built into the exe (assets/ghostwrite.rc).
+        hIcon: LoadIconW(GetModuleHandleW(None).map(HINSTANCE::from).unwrap_or_default(), PCWSTR(1 as *const u16))
+            .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+            .unwrap_or_default(),
         ..Default::default()
     };
     let tip: Vec<u16> = "Ghostwrite: AI autocomplete".encode_utf16().collect();
