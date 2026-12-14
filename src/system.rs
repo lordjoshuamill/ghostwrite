@@ -173,3 +173,11 @@ pub fn info_box(title: &str, text: &str) {
         MessageBoxW(None, PCWSTR(b.as_ptr()), PCWSTR(t.as_ptr()), MB_OK | MB_ICONINFORMATION);
     }
 }
+
+/// Version shown to the user, e.g. "0.1.0 (build 12)".
+pub fn version() -> String {
+    format!("{} (build {})", env!("CARGO_PKG_VERSION"), env!("GHOSTWRITE_BUILD"))
+}
+
+/// Where new builds are published (GitHub Releases of the private repo; needs your GitHub sign-in).
+pub const RELEASES_URL: &str = "https://github.com/lordjoshuamill/ghostwrite/releases/latest";

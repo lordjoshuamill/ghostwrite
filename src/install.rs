@@ -132,7 +132,7 @@ fn register_uninstall(exe: &Path) {
         }
         let exe_s = exe.to_string_lossy().to_string();
         set_reg_str(key, "DisplayName", "Ghostwrite");
-        set_reg_str(key, "DisplayVersion", env!("CARGO_PKG_VERSION"));
+        set_reg_str(key, "DisplayVersion", &system::version());
         set_reg_str(key, "Publisher", "Ghostwrite (prototype)");
         set_reg_str(key, "DisplayIcon", &exe_s);
         set_reg_str(key, "InstallLocation", &install_dir().to_string_lossy());

@@ -6,6 +6,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: windows-latest
@@ -59,11 +62,23 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory dist | Out-Null
-          Copy-Item target/x86_64-pc-windows-msvc/release/ghostwrite.exe dist/Ghostwrite.exe
-          Copy-Item README.md dist/
+          New-Item -ItemType Directory dist/Ghostwrite | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/ghostwrite.exe dist/Ghostwrite/Ghostwrite.exe
+          Copy-Item "assets/Read me.txt" dist/Ghostwrite/
+          Compress-Archive -Path dist/Ghostwrite -DestinationPath dist/Ghostwrite.zip
 
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() && steps.window.outcome != 'skipped' }}
         with:
           name: ghostwrite-windows
-          path: dist/
+          path: dist/Ghostwrite/
+
+      # Every build of main becomes a release, so the app's "Get the latest version" finds it.
+      - name: Publish release
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && !cancelled() && steps.window.outcome != 'skipped' }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "build-${{ github.run_number }}"
+          gh release create $tag dist/Ghostwrite.zip --title "Ghostwrite build ${{ github.run_number }}" --notes "Download Ghostwrite.zip, open it and double-click Ghostwrite.exe to install or update. Commit ${{ github.sha }}." --latest

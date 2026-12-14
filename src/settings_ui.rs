@@ -758,7 +758,22 @@ impl App {
             });
         });
         ui.add_space(6.0);
-        ui.label(RichText::new(format!("Ghostwrite {} (working name). Prototype.", env!("CARGO_PKG_VERSION"))).color(MUTED));
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Updates").size(16.0).strong());
+                    ui.label(RichText::new(format!("You have Ghostwrite {}.", system::version())).color(MUTED));
+                    ui.label(RichText::new("Download Ghostwrite.zip from the latest release, open it and double-click Ghostwrite.exe. It updates in place and keeps your settings.").color(MUTED));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Get the latest version").clicked() {
+                        system::open_url(system::RELEASES_URL);
+                    }
+                });
+            });
+        });
+        ui.add_space(6.0);
+        ui.label(RichText::new(format!("Ghostwrite {} (working name). Prototype.", system::version())).color(MUTED));
     }
 }
 
@@ -791,6 +806,9 @@ impl App {
                             ui.label(RichText::new(format!("Couldn't install: {e}")).color(BAD));
                         }
                         ui.add_space(8.0);
+                        if updating {
+                            ui.label(RichText::new(format!("This will update your installed Ghostwrite to {}. Your settings stay.", system::version())).color(MUTED));
+                        }
                         let label = if updating { "Update Ghostwrite" } else { "Install Ghostwrite" };
                         let btn = egui::Button::new(RichText::new(label).size(17.0).color(Color32::WHITE))
                             .fill(ACCENT)
