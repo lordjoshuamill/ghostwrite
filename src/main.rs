@@ -147,6 +147,18 @@ fn main() {
             }
         }
     }
+    if has("--update-selftest") {
+        match update::selftest() {
+            Ok(m) => {
+                config::log(&format!("update self-test: {m}"));
+                std::process::exit(0)
+            }
+            Err(e) => {
+                config::log(&format!("update self-test failed: {e}"));
+                std::process::exit(1);
+            }
+        }
+    }
     if has("--uninstall") {
         install::uninstall_flow();
         return;
@@ -163,7 +175,9 @@ fn main() {
         match install::install(desktop, autostart) {
             Ok(()) => {
                 config::log(&format!("updated to {}", system::version()));
-                let _ = std::process::Command::new(install::installed_exe()).arg("--settings").spawn();
+                // Started with no arguments, the installed copy runs suggestions
+                // in the background again and opens its window.
+                let _ = std::process::Command::new(install::installed_exe()).spawn();
             }
             Err(e) => {
                 config::log(&format!("update failed: {e}"));

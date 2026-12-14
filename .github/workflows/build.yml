@@ -47,6 +47,19 @@ jobs:
           if ($p.ExitCode -ne 0) { throw "the UI self-test failed with code $($p.ExitCode)" }
           Write-Host "Every page drew"
 
+      # The in-app updater must reach GitHub over https, follow the download
+      # redirect and match the published digest. This does all of that for real.
+      - name: Check the updater can download a release
+        shell: pwsh
+        env:
+          GHOSTWRITE_GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          $exe = "target/x86_64-pc-windows-msvc/release/ghostwrite.exe"
+          $p = Start-Process $exe -ArgumentList "--update-selftest" -PassThru -Wait
+          Get-Content (Join-Path $env:APPDATA "Ghostwrite\ghostwrite.log") -ErrorAction SilentlyContinue | Select-Object -Last 3
+          if ($p.ExitCode -ne 0) { throw "the update self-test failed with code $($p.ExitCode)" }
+          Write-Host "Updater works"
+
       # Package even when only the window test failed, so the build can still be tried on a real PC.
       - name: Package
         if: ${{ !cancelled() && steps.window.outcome != 'skipped' }}

@@ -42,6 +42,8 @@ pub struct Config {
     pub app_notes: std::collections::BTreeMap<String, String>,
     /// Font used to draw suggestions.
     pub font: String,
+    /// The welcome walkthrough has been finished or skipped.
+    pub onboarded: bool,
 }
 
 impl Default for Config {
@@ -75,6 +77,7 @@ impl Default for Config {
             about_you: String::new(),
             app_notes: Default::default(),
             font: "Segoe UI".into(),
+            onboarded: false,
         }
     }
 }

@@ -186,6 +186,11 @@ struct App {
     /// The check started on its own when the window opened (stays quiet if it fails).
     update_auto: bool,
     update_started: bool,
+    /// The welcome walkthrough's step, while it's showing.
+    welcome: Option<usize>,
+    welcome_since: Instant,
+    /// 1.0 when moving forward through the walkthrough, -1.0 going back.
+    welcome_dir: f32,
 }
 
 impl App {
@@ -199,7 +204,7 @@ impl App {
         let (tx, rx) = channel();
         let cfg = config::load();
         crate::ui_kit::set_appearance(ctx, &cfg.appearance);
-        let app = App {
+        let mut app = App {
             mode,
             install_state: InstallState::Ready,
             want_desktop_icon: true,
@@ -245,7 +250,17 @@ impl App {
             opened_at: Instant::now(),
             update_auto: false,
             update_started: false,
+            welcome: match std::env::var("GHOSTWRITE_PAGE").as_deref() {
+                Ok(p) if p.starts_with("welcome") => p[7..].parse().ok().or(Some(0)),
+                _ => None,
+            },
+            welcome_since: Instant::now(),
+            welcome_dir: 1.0,
         };
+        // Someone new sees the welcome walkthrough first.
+        if mode == Mode::Settings && !app.cfg.onboarded && app.welcome.is_none() {
+            app.welcome = Some(0);
+        }
         app
     }
 
@@ -1147,6 +1162,14 @@ impl App {
                 "When you finish a word with a space, full stop or comma, a clear typo is corrected. Press Backspace straight after to put your word back.",
                 &mut self.cfg.autocorrect,
             );
+            divider(ui);
+            row(ui, "Welcome tour", "The short introduction you saw on the first day.", |ui| {
+                if secondary(ui, "Show again").clicked() {
+                    self.welcome = Some(0);
+                    self.welcome_since = Instant::now();
+                    self.welcome_dir = 1.0;
+                }
+            });
         });
 
         section(ui, "Updates");
@@ -1317,6 +1340,7 @@ pub fn selftest() -> Result<(), String> {
     let run = |mode: Mode, pages: &[Page]| -> Result<(), String> {
         let ctx = egui::Context::default();
         let mut app = App::with_ctx(&ctx, mode);
+        app.welcome = None;
         for &p in pages {
             app.page = p;
             for _ in 0..3 {
@@ -1334,6 +1358,22 @@ pub fn selftest() -> Result<(), String> {
     };
     run(Mode::Settings, &[Page::Home, Page::You, Page::Apps, Page::Model, Page::Shortcuts, Page::About])?;
     run(Mode::Installer, &[Page::Home])?;
+    // Every step of the welcome walkthrough.
+    for step in 0..WELCOME_STEPS {
+        let ctx = egui::Context::default();
+        let mut app = App::with_ctx(&ctx, Mode::Settings);
+        app.welcome = Some(step);
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(860.0, 600.0))),
+                ..Default::default()
+            };
+            let out = ctx.run(input, |c| app.draw(c));
+            if out.shapes.is_empty() {
+                return Err(format!("welcome step {step} drew nothing"));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1353,6 +1393,15 @@ impl App {
             self.check_for_update(ctx, true);
         }
         ctx.request_repaint_after(Duration::from_secs(3));
+
+        if let Some(step) = self.welcome {
+            self.welcome(ctx, step);
+            let typing = ctx.memory(|m| m.focused().is_some());
+            if !ctx.input(|i| i.pointer.any_down()) && !typing {
+                self.save_if_changed();
+            }
+            return;
+        }
 
         egui::SidePanel::left("nav")
             .resizable(false)
@@ -1438,4 +1487,362 @@ fn human_size(bytes: u64) -> String {
     } else {
         format!("{:.0} MB", mb)
     }
+}
+
+// ------------------------------------------------------------------ welcome --
+
+/// How many steps the welcome walkthrough has.
+const WELCOME_STEPS: usize = 5;
+
+impl App {
+    /// The first-run walkthrough: what Ghostwrite does, how to take a
+    /// suggestion, getting the model, a few choices, and a first try.
+    fn welcome(&mut self, ctx: &egui::Context, step: usize) {
+        let p = pal();
+        let mut go: Option<usize> = None;
+        let mut finish = false;
+        let ready = self.ollama_up == Some(true) && self.model_installed(&self.cfg.model.clone());
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::default().fill(Color32::TRANSPARENT).inner_margin(egui::Margin::symmetric(32, 22)))
+            .show(ctx, |ui| {
+                let full = ui.max_rect();
+                // Skip, top right, on every step but the last.
+                if step + 1 < WELCOME_STEPS {
+                    let skip = egui::Rect::from_min_size(egui::pos2(full.right() - 70.0, full.top()), egui::vec2(70.0, 28.0));
+                    let r = ui.put(skip, egui::Label::new(RichText::new("Skip").color(p.muted).size(14.0)).sense(egui::Sense::click()));
+                    if r.hovered() {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if r.clicked() {
+                        finish = true;
+                    }
+                }
+
+                // The step's content, in a centred column, gliding in from the side.
+                let t = (self.welcome_since.elapsed().as_secs_f32() / 0.32).min(1.0);
+                if t < 1.0 {
+                    ctx.request_repaint();
+                }
+                let ease = 1.0 - (1.0 - t).powi(3);
+                let col_w = full.width().min(520.0);
+                let footer_h = 92.0;
+                let body = egui::Rect::from_min_max(
+                    egui::pos2(full.center().x - col_w / 2.0 + 28.0 * (1.0 - ease) * self.welcome_dir, full.top() + 30.0),
+                    egui::pos2(full.center().x + col_w / 2.0 + 28.0 * (1.0 - ease) * self.welcome_dir, full.bottom() - footer_h),
+                );
+                let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(egui::Align::Center)));
+                body_ui.multiply_opacity(ease);
+                egui::ScrollArea::vertical().id_salt(("welcome", step)).auto_shrink([false, false]).show(&mut body_ui, |ui| {
+                    ui.set_width(col_w);
+                    ui.vertical_centered(|ui| match step {
+                        0 => self.welcome_hello(ui),
+                        1 => self.welcome_how(ui),
+                        2 => self.welcome_model(ui, ctx, ready),
+                        3 => self.welcome_yours(ui),
+                        _ => self.welcome_try(ui, ctx, ready),
+                    });
+                });
+
+                // Footer: dots for the steps, Back and the main button.
+                let foot = egui::Rect::from_min_max(egui::pos2(full.center().x - col_w / 2.0, full.bottom() - footer_h + 20.0), egui::pos2(full.center().x + col_w / 2.0, full.bottom()));
+                let mut foot_ui = ui.new_child(egui::UiBuilder::new().max_rect(foot).layout(egui::Layout::top_down(egui::Align::Center)));
+                welcome_dots(&mut foot_ui, step);
+                foot_ui.add_space(16.0);
+                foot_ui.horizontal(|ui| {
+                    if step > 0 {
+                        if secondary(ui, "Back").clicked() {
+                            go = Some(step - 1);
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let label = match step {
+                            0 => "Get started",
+                            2 if !ready => "Set up later",
+                            s if s + 1 == WELCOME_STEPS => "Start writing",
+                            _ => "Continue",
+                        };
+                        if primary(ui, label).clicked() {
+                            if step + 1 >= WELCOME_STEPS {
+                                finish = true;
+                            } else {
+                                go = Some(step + 1);
+                            }
+                        }
+                    });
+                });
+            });
+
+        if let Some(next) = go {
+            self.welcome_dir = if next > step { 1.0 } else { -1.0 };
+            self.welcome = Some(next);
+            self.welcome_since = Instant::now();
+        }
+        if finish {
+            self.welcome = None;
+            self.cfg.onboarded = true;
+            self.page = Page::Home;
+            self.page_since = Instant::now();
+            crate::ui_kit::start_page(ctx);
+        }
+    }
+
+    fn welcome_hello(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(36.0);
+        // The ghost floats gently.
+        let time = ui.ctx().input(|i| i.time) as f32;
+        ui.ctx().request_repaint();
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(112.0, 112.0), egui::Sense::hover());
+        let lift = (time * 1.6).sin() * 3.0;
+        crate::ui_kit::logo(ui.painter(), egui::Rect::from_center_size(rect.center() + egui::vec2(0.0, lift), egui::vec2(96.0, 96.0)));
+        ui.add_space(22.0);
+        ui.label(display("Welcome to Ghostwrite", 32.0));
+        ui.add_space(10.0);
+        ui.add(egui::Label::new(muted("As you type, Ghostwrite suggests how your sentence might go, in grey, right where you're writing. It works in almost any app.").size(16.0)).wrap());
+        ui.add_space(22.0);
+        group(ui, |ui| {
+            row(ui, "Private by design", "The AI runs on this PC. What you type is never sent anywhere.", |_| {});
+            divider(ui);
+            row(ui, "Yours to steer", "Take a suggestion with one key, or keep typing to ignore it.", |_| {});
+        });
+    }
+
+    fn welcome_how(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(20.0);
+        ui.label(display("How it works", 30.0));
+        ui.add_space(8.0);
+        ui.add(egui::Label::new(muted("Pause for a moment and a suggestion appears. Take it, or carry on typing.").size(15.5)).wrap());
+        ui.add_space(20.0);
+        welcome_demo(ui);
+        ui.add_space(20.0);
+        group(ui, |ui| {
+            let rows: [(&str, &[&str]); 3] = [
+                ("Take the next word", &["Tab"]),
+                ("Take the whole suggestion", &["`"]),
+                ("Hide it", &["Esc"]),
+            ];
+            for (k, (what, keys)) in rows.iter().enumerate() {
+                row(ui, what, "", |ui| {
+                    for key in keys.iter().rev() {
+                        keycap(ui, key);
+                    }
+                });
+                if k + 1 < rows.len() {
+                    divider(ui);
+                }
+            }
+        });
+        ui.add_space(8.0);
+        ui.label(small_muted("` is the key above Tab, left of 1."));
+    }
+
+    fn welcome_model(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, ready: bool) {
+        let p = pal();
+        ui.add_space(20.0);
+        ui.label(display("Set up the AI", 30.0));
+        ui.add_space(8.0);
+        ui.add(
+            egui::Label::new(
+                muted("Ghostwrite uses Ollama, a free app that runs AI models on your own PC, and a small model made for continuing sentences.").size(15.5),
+            )
+            .wrap(),
+        );
+        ui.add_space(20.0);
+        let model = self.cfg.model.clone();
+        let pulling = self.pulling.as_ref().map(|(m, _, _)| m == &model).unwrap_or(false);
+        group(ui, |ui| {
+            // Step one: Ollama.
+            let (ollama_sub, ollama_ok) = match self.ollama_up {
+                None => ("Checking…", false),
+                Some(true) => ("Running on this PC.", true),
+                Some(false) => ("Not found. Install it, open it, then check again.", false),
+            };
+            row(ui, "1. Ollama", ollama_sub, |ui| {
+                if ollama_ok {
+                    welcome_check(ui);
+                } else if self.ollama_up == Some(false) {
+                    if secondary(ui, "Check again").clicked() {
+                        self.refresh_now(ctx);
+                    }
+                    if primary(ui, "Get Ollama").clicked() {
+                        system::open_url("https://ollama.com/download");
+                    }
+                }
+            });
+            divider(ui);
+            // Step two: the model.
+            let have = self.model_installed(&model);
+            let sub = if have {
+                format!("{model} is ready.")
+            } else if model == BEST_MODEL {
+                format!("{model}, about 400 MB. Small and fast.")
+            } else {
+                format!("{model} isn't downloaded yet.")
+            };
+            row(ui, "2. The writing model", &sub, |ui| {
+                if have {
+                    welcome_check(ui);
+                } else if !pulling {
+                    ui.add_enabled_ui(self.ollama_up == Some(true) && self.pulling.is_none(), |ui| {
+                        if primary(ui, "Download").clicked() {
+                            self.start_pull(&model, ctx);
+                        }
+                    });
+                }
+            });
+        });
+        if pulling {
+            self.pull_progress(ui);
+        }
+        ui.add_space(12.0);
+        if ready {
+            ui.label(RichText::new("All set. Suggestions are ready to go.").color(p.ok));
+        } else {
+            ui.add(egui::Label::new(small_muted("You can also do this later from the Model page.")).wrap());
+        }
+    }
+
+    fn welcome_yours(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(20.0);
+        ui.label(display("Make it yours", 30.0));
+        ui.add_space(8.0);
+        ui.add(egui::Label::new(muted("A few choices. You can change any of them later.").size(15.5)).wrap());
+        ui.add_space(20.0);
+        group(ui, |ui| {
+            switch_row(ui, "Fix typos as I type", "A clear typo is corrected when you finish the word. Backspace puts it back.", &mut self.cfg.autocorrect);
+            divider(ui);
+            switch_row(ui, "Learn how I write", "Learns from sentences you finish, kept encrypted on this PC.", &mut self.cfg.learning);
+        });
+        ui.add_space(16.0);
+        panel(ui, |ui| ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+            ui.label(strong("About you", 15.0));
+            ui.add_space(2.0);
+            ui.add(egui::Label::new(small_muted("Optional. A sentence or two that every suggestion takes into account.")).wrap());
+            ui.add_space(8.0);
+            ui.add(
+                egui::TextEdit::multiline(&mut self.cfg.about_you)
+                    .hint_text("I'm a designer. I write short, friendly messages and use British spelling.")
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY)
+                    .margin(egui::Margin::same(10))
+                    .char_limit(400),
+            );
+        }));
+    }
+
+    fn welcome_try(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, ready: bool) {
+        ui.add_space(20.0);
+        ui.label(display("Give it a try", 30.0));
+        ui.add_space(8.0);
+        if ready {
+            ui.add(egui::Label::new(muted("Start a sentence below and pause. This works the same way in your other apps.").size(15.5)).wrap());
+            ui.add_space(18.0);
+            panel(ui, |ui| ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| self.try_it(ui, ctx)));
+        } else {
+            ui.add(egui::Label::new(muted("Once Ollama and the model are ready, suggestions start on their own. You can finish setting up now or later from the Model page.").size(15.5)).wrap());
+            ui.add_space(14.0);
+            if secondary(ui, "Set up the AI").clicked() {
+                self.welcome = Some(2);
+                self.welcome_since = Instant::now();
+                self.welcome_dir = -1.0;
+            }
+        }
+        ui.add_space(18.0);
+        group(ui, |ui| {
+            row(ui, "Find Ghostwrite later", "It runs quietly in the tray near the clock. Open it from there or the Start menu.", |_| {});
+        });
+    }
+}
+
+/// One dot per step; the current one stretches into a pill.
+fn welcome_dots(ui: &mut egui::Ui, step: usize) {
+    let p = pal();
+    let gap = 8.0;
+    let widths: Vec<f32> = (0..WELCOME_STEPS)
+        .map(|i| 7.0 + 15.0 * ui.ctx().animate_bool_with_time(egui::Id::new(("welcome-dot", i)), i == step, 0.25))
+        .collect();
+    let total: f32 = widths.iter().sum::<f32>() + gap * (WELCOME_STEPS as f32 - 1.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(total, 7.0), egui::Sense::hover());
+    let mut x = rect.left();
+    for (i, w) in widths.iter().enumerate() {
+        let r = egui::Rect::from_min_size(egui::pos2(x, rect.top()), egui::vec2(*w, 7.0));
+        let col = if i == step { p.accent } else { p.faint.gamma_multiply(0.45) };
+        ui.painter().rect_filled(r, 3.5, col);
+        x += w + gap;
+    }
+}
+
+/// A small green tick.
+fn welcome_check(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
+    let c = rect.center();
+    ui.painter().circle_filled(c, 11.0, pal().ok);
+    ui.painter().add(egui::Shape::line(
+        vec![c + egui::vec2(-5.0, 0.0), c + egui::vec2(-1.5, 4.0), c + egui::vec2(5.5, -4.0)],
+        egui::Stroke::new(2.2_f32, Color32::WHITE),
+    ));
+}
+
+/// A looping demo of a suggestion: text is typed, grey text appears, and Tab
+/// takes it a word at a time.
+fn welcome_demo(ui: &mut egui::Ui) {
+    let p = pal();
+    let typed = "Thanks for sending the plans over. I'll";
+    let words = [" have", " a look", " tonight."];
+    let time = ui.ctx().input(|i| i.time) as f32;
+    ui.ctx().request_repaint();
+    let t = time % 7.0;
+    // 0 to 2.2 s: typing. 2.2 s: the suggestion fades in. 3.2, 3.9 and 4.6 s: Tab.
+    let shown_chars = ((t / 2.2).min(1.0) * typed.chars().count() as f32) as usize;
+    let mut solid: String = typed.chars().take(shown_chars).collect();
+    let taken = [3.2, 3.9, 4.6].iter().filter(|&&k| t >= k).count();
+    for w in words.iter().take(taken) {
+        solid.push_str(w);
+    }
+    let ghost: String = if t >= 2.2 { words[taken.min(words.len())..].concat() } else { String::new() };
+    let ghost_alpha = ((t - 2.2) / 0.35).clamp(0.0, 1.0);
+    let caption = if t < 2.2 {
+        "You type as usual…"
+    } else if t < 3.2 {
+        "…pause, and a suggestion appears in grey."
+    } else if t < 5.0 {
+        "Tab takes it one word at a time."
+    } else {
+        "Done, without typing the rest."
+    };
+    let pressing = [3.2_f32, 3.9, 4.6].iter().any(|k| t >= *k && t < *k + 0.25);
+
+    panel(ui, |ui| {
+        let font = egui::FontId::proportional(17.0);
+        let mut job = egui::text::LayoutJob::default();
+        job.append(&solid, 0.0, egui::TextFormat { font_id: font.clone(), color: p.text, ..Default::default() });
+        job.append(&ghost, 0.0, egui::TextFormat { font_id: font.clone(), color: p.faint.gamma_multiply(ghost_alpha), ..Default::default() });
+        job.wrap.max_width = ui.available_width();
+        let galley = ui.fonts(|f| f.layout_job(job));
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), galley.size().y.max(48.0)), egui::Sense::hover());
+        let origin = rect.left_top() + egui::vec2(0.0, (rect.height() - galley.size().y) / 2.0);
+        // Blinking caret after the typed text.
+        let cursor = galley.pos_from_ccursor(egui::text::CCursor::new(solid.chars().count()));
+        if (time * 2.0).fract() < 0.6 {
+            let x = origin.x + cursor.min.x;
+            ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(x, origin.y + cursor.min.y + 2.0), egui::vec2(1.6, cursor.height() - 4.0)), 0.0, p.accent);
+        }
+        ui.painter().galley(origin, galley, p.text);
+    });
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        let w = ui.available_width();
+        let cap = ui.painter().layout_no_wrap(caption.to_string(), egui::FontId::proportional(13.5), p.muted);
+        let key_w = 46.0;
+        ui.add_space(((w - cap.size().x - key_w - 10.0) / 2.0).max(0.0));
+        // A Tab key that lights up when the demo presses it.
+        let (k, _) = ui.allocate_exact_size(egui::vec2(key_w, 24.0), egui::Sense::hover());
+        let lit = ui.ctx().animate_bool_with_time(egui::Id::new("demo-tab"), pressing, 0.1);
+        ui.painter().rect_filled(k.shrink(lit), 6.0, lerp_color(p.control, p.accent, lit));
+        ui.painter().rect_stroke(k.shrink(lit), 6.0, egui::Stroke::new(1.0_f32, p.hairline), egui::StrokeKind::Inside);
+        let kt = ui.painter().layout_no_wrap("Tab".into(), egui::FontId::proportional(12.5), lerp_color(p.text, Color32::WHITE, lit));
+        ui.painter().galley(k.center() - kt.size() / 2.0, kt, p.text);
+        ui.add_space(10.0);
+        ui.label(RichText::new(caption).color(p.muted).size(13.5));
+    });
 }
