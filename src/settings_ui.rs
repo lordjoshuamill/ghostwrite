@@ -680,7 +680,7 @@ impl App {
             ui.add_space(8.0);
             ui.add(
                 egui::TextEdit::multiline(&mut self.cfg.about_you)
-                    .hint_text("I'm an architect in Lusaka. I write short, friendly messages in English and use British spelling.")
+                    .hint_text("I'm a designer. I write short, friendly messages and use British spelling.")
                     .desired_rows(3)
                     .desired_width(f32::INFINITY)
                     .margin(egui::Margin::same(10))
