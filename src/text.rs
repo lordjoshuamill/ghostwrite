@@ -192,6 +192,14 @@ pub fn polish(before: &str, suggestion: &str) -> Option<String> {
     if !s.chars().any(|c| c.is_alphanumeric()) {
         return None;
     }
+    // A bare number (no letters) out of nowhere is noise; keep it only when
+    // numbers are already being typed nearby.
+    if !s.chars().any(|c| c.is_alphabetic()) {
+        let tail: String = before.chars().rev().take(20).collect();
+        if !tail.chars().any(|c| c.is_ascii_digit()) {
+            return None;
+        }
+    }
     let lower = s.to_lowercase();
     for bad in ["<|", "user:", "assistant:", "###", "http", "```", "text typed in", "this person wrote", "\u{fffd}"] {
         if lower.contains(bad) {
@@ -311,6 +319,8 @@ mod tests {
         assert_eq!(polish("We met on Monday and agreed ", "on Monday and agreed").as_deref(), None);
         assert_eq!(polish("Hello ", ", world").as_deref(), Some("world"));
         assert_eq!(polish("It costs ", "3.5 dollars").as_deref(), Some("3.5 dollars"));
+        assert_eq!(polish("Testing out the new version ", "4444"), None);
+        assert_eq!(polish("Call me on 0977 ", "123 456").as_deref(), Some("123 456"));
         assert_eq!(polish("Thank", "s for the update").as_deref(), Some("s for the update"));
     }
 

@@ -220,6 +220,8 @@ struct App {
     /// Sentences learning has kept, read from the encrypted file.
     kept: usize,
     confirm_forget: bool,
+    web_apps: bool,
+    web_apps_changed: bool,
 }
 
 impl App {
@@ -286,6 +288,8 @@ impl App {
             note_text: String::new(),
             kept: 0,
             confirm_forget: false,
+            web_apps: system::web_apps_enabled(),
+            web_apps_changed: false,
         };
         app
     }
@@ -725,6 +729,27 @@ impl App {
     fn apps(&mut self, ui: &mut egui::Ui) {
         ui.label(RichText::new("Apps").size(26.0).strong());
         ui.label(RichText::new("Ghostwrite works in any app that shares its text with Windows. It stays off in the apps listed here. Password boxes are always skipped.").color(MUTED));
+        ui.add_space(6.0);
+
+        card(ui, |ui| {
+            let mut on = self.web_apps;
+            if toggle_row(
+                ui,
+                "WhatsApp, Teams and other web-based apps",
+                "These apps keep their text to themselves unless accessibility is switched on for them. This switches it on for your Windows account. They may use a little more memory.",
+                &mut on,
+            ) {
+                system::set_web_apps(on);
+                self.web_apps = system::web_apps_enabled();
+                self.web_apps_changed = true;
+            }
+            if self.web_apps_changed {
+                ui.label(
+                    RichText::new("Fully quit WhatsApp (and the other apps) and open them again for this to take effect. If they keep running in the tray, restarting your PC also works.")
+                        .color(ACCENT),
+                );
+            }
+        });
         ui.add_space(6.0);
 
         card(ui, |ui| {

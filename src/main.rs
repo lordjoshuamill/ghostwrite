@@ -58,6 +58,10 @@ static STATE: OnceLock<Mutex<Shown>> = OnceLock::new();
 static WORKER: OnceLock<Mutex<Sender<u64>>> = OnceLock::new();
 static CFG: OnceLock<RwLock<config::Config>> = OnceLock::new();
 static CFG_VERSION: AtomicU64 = AtomicU64::new(0);
+/// Counts accepts, so the worker knows to wait for the app to show the typed text.
+static ACCEPT_SEQ: AtomicU64 = AtomicU64::new(0);
+/// What the last accept typed.
+static ACCEPTED: Mutex<String> = Mutex::new(String::new());
 
 fn cfg() -> config::Config {
     CFG.get().map(|c| c.read().unwrap().clone()).unwrap_or_default()
@@ -211,6 +215,7 @@ fn worker(mut cfg: config::Config, rx: std::sync::mpsc::Receiver<u64>) {
     // Last prediction, so typing along with a suggestion doesn't call the model again.
     let mut last_ctx = String::new();
     let mut last_sugg = String::new();
+    let mut seen_accept = ACCEPT_SEQ.load(Ordering::SeqCst);
 
     while let Ok(mut gen) = rx.recv() {
         // Only the newest request matters.
@@ -241,13 +246,41 @@ fn worker(mut cfg: config::Config, rx: std::sync::mpsc::Receiver<u64>) {
             }
         }
         let started = std::time::Instant::now();
-        let info = match reader.read(cfg.context_chars) {
+        let mut info = match reader.read(cfg.context_chars) {
             Ok(i) => i,
             Err(why) => {
                 config::log(&format!("no suggestion: {why}"));
                 continue;
             }
         };
+        // Right after Tab, the app may not show the typed words yet. Reading too
+        // early made the same suggestion show (and get typed) again, so wait
+        // until the field ends with what was just typed.
+        let accept_now = ACCEPT_SEQ.load(Ordering::SeqCst);
+        if accept_now != seen_accept {
+            seen_accept = accept_now;
+            let typed = ACCEPTED.lock().unwrap().trim_end().to_string();
+            let mut caught_up = typed.is_empty() || info.before.ends_with(&typed);
+            for _ in 0..10 {
+                if caught_up {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                if let Ok(i) = reader.read(cfg.context_chars) {
+                    info = i;
+                }
+                caught_up = info.before.ends_with(&typed);
+            }
+            if !caught_up {
+                config::log(&format!("no suggestion: the app hadn't shown the accepted words yet ({})", info.process));
+                last_ctx.clear();
+                last_sugg.clear();
+                continue;
+            }
+            if gen != GENERATION.load(Ordering::SeqCst) {
+                continue;
+            }
+        }
         if cfg.excluded_apps.iter().any(|a| a.eq_ignore_ascii_case(&info.process)) {
             config::log(&format!("no suggestion: {} is on the excluded list", info.process));
             continue;
@@ -432,6 +465,8 @@ fn accept(all: bool) {
         return;
     }
     let (insert, rest) = if all { (text.clone(), String::new()) } else { text::next_word(&text) };
+    *ACCEPTED.lock().unwrap() = insert.clone();
+    ACCEPT_SEQ.fetch_add(1, Ordering::SeqCst);
     send_text(&insert);
     config::add_words(insert.split_whitespace().count() as u64);
     if !rest.trim().is_empty() {
