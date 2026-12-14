@@ -151,7 +151,8 @@ rustc --edition 2021 --test src/text.rs -o text_tests && ./text_tests
 - `src/memory.rs`: saves learned sentences encrypted with Windows DPAPI
 - `src/config.rs`: settings, word stats and log file
 - `src/settings_ui.rs`: the app window (egui), run as `ghostwrite.exe --settings`
+- `src/ui_kit.rs`: the app's look: Inter typeface, light and dark colours that follow Windows, grouped panels, switches, buttons and sidebar icons
 - `src/system.rs`: start with Windows, finding the running app, app list
 - `src/install.rs`: install, update and uninstall (shortcuts, Settings > Apps entry)
-- `assets/`: the app icon
+- `assets/`: the app icon, and the Inter typeface (SIL Open Font License, in `assets/fonts/OFL.txt`)
 - `.github/workflows/build.yml`: builds, tests and smoke-runs the exe on a Windows machine for every push

@@ -12,6 +12,7 @@ mod learn;
 mod memory;
 mod llm;
 mod settings_ui;
+mod ui_kit;
 mod system;
 mod text;
 mod uia;
