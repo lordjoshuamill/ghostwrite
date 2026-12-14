@@ -98,8 +98,32 @@ pub fn run() -> eframe::Result<()> {
     // can only be started once per process).
     let use_gl = std::env::args().any(|a| a == "--gl");
     let renderer = if use_gl { eframe::Renderer::Glow } else { eframe::Renderer::Wgpu };
+    // Pick the best graphics adapter, but accept Windows' built-in software one
+    // (WARP) too, so the window opens even without a graphics driver.
+    let selector: eframe::egui_wgpu::NativeAdapterSelectorMethod = std::sync::Arc::new(|adapters, surface| {
+        use eframe::wgpu::DeviceType;
+        let rank = |t: DeviceType| match t {
+            DeviceType::DiscreteGpu => 0,
+            DeviceType::IntegratedGpu => 1,
+            DeviceType::VirtualGpu => 2,
+            DeviceType::Other => 3,
+            DeviceType::Cpu => 4,
+        };
+        adapters
+            .iter()
+            .filter(|a| surface.map_or(true, |s| a.is_surface_supported(s)))
+            .min_by_key(|a| rank(a.get_info().device_type))
+            .cloned()
+            .ok_or_else(|| format!("none of the {} graphics adapters can draw to this window", adapters.len()))
+    });
+    let mut wgpu_options = eframe::egui_wgpu::WgpuConfiguration::default();
+    wgpu_options.wgpu_setup = eframe::egui_wgpu::WgpuSetup::CreateNew(eframe::egui_wgpu::WgpuSetupCreateNew {
+        native_adapter_selector: Some(selector),
+        ..Default::default()
+    });
     let options = eframe::NativeOptions {
         renderer,
+        wgpu_options,
         viewport: egui::ViewportBuilder::default()
             .with_title(system::SETTINGS_TITLE)
             .with_inner_size([860.0, 600.0])

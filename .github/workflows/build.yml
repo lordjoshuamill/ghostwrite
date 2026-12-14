@@ -39,9 +39,13 @@ jobs:
         shell: pwsh
         run: |
           $exe = "target/x86_64-pc-windows-msvc/release/ghostwrite.exe"
+          Remove-Item (Join-Path $env:APPDATA "Ghostwrite\ghostwrite.log") -ErrorAction SilentlyContinue
           $p = Start-Process $exe -ArgumentList "--settings" -PassThru
           Start-Sleep -Seconds 8
           Get-Content (Join-Path $env:APPDATA "Ghostwrite\ghostwrite.log") -ErrorAction SilentlyContinue | Select-Object -Last 5
+          # A failed start writes "could not start" to the log (and its message box
+          # would also be titled Ghostwrite), so check the log, not just the title.
+          if (Select-String -Path (Join-Path $env:APPDATA "Ghostwrite\ghostwrite.log") -Pattern "app window could not start" -Quiet) { throw "the app window could not start" }
           $win = Get-Process ghostwrite -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -eq "Ghostwrite" }
           if (-not $win) { throw "the app window did not open" }
           Write-Host "Window open in process $($win.Id)"
