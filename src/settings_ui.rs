@@ -84,6 +84,7 @@ fn toggle_row(ui: &mut egui::Ui, title: &str, about: &str, on: &mut bool) -> boo
 #[derive(PartialEq, Clone, Copy)]
 enum Page {
     Home,
+    You,
     Apps,
     Model,
     Shortcuts,
@@ -213,6 +214,12 @@ struct App {
 
     new_app: String,
     running_apps: Vec<String>,
+
+    note_app: String,
+    note_text: String,
+    /// Sentences learning has kept, read from the encrypted file.
+    kept: usize,
+    confirm_forget: bool,
 }
 
 impl App {
@@ -249,6 +256,7 @@ impl App {
             want_desktop_icon: true,
             want_autostart: true,
             page: match std::env::var("GHOSTWRITE_PAGE").as_deref() {
+                Ok("you") => Page::You,
                 Ok("apps") => Page::Apps,
                 Ok("model") => Page::Model,
                 Ok("shortcuts") => Page::Shortcuts,
@@ -274,6 +282,10 @@ impl App {
             try_busy: false,
             new_app: String::new(),
             running_apps: Vec::new(),
+            note_app: String::new(),
+            note_text: String::new(),
+            kept: 0,
+            confirm_forget: false,
         };
         app
     }
@@ -287,6 +299,9 @@ impl App {
         self.last_status = Instant::now();
         self.running = system::background_running();
         self.stats = config::load_stats();
+        if self.page == Page::You {
+            self.kept = crate::memory::count();
+        }
         let url = self.cfg.ollama_url.trim_end_matches('/').to_string();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
@@ -359,7 +374,7 @@ impl App {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let llm = crate::llm::Llm::new(cfg);
-            let s = llm.complete(&text, "", "");
+            let s = llm.complete(&text, "", "", &[]);
             let _ = tx.send(Msg::Suggestion { for_text: text, text: s });
             ctx.request_repaint();
         });
@@ -591,6 +606,120 @@ impl App {
                 ui.add(egui::ProgressBar::new(*done).show_percentage());
             }
         }
+    }
+
+    fn you(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("You").size(26.0).strong());
+        ui.label(RichText::new("Help suggestions sound like you. Everything here stays on this PC.").color(MUTED));
+        ui.add_space(6.0);
+
+        card(ui, |ui| {
+            ui.label(RichText::new("About you").strong());
+            ui.label(RichText::new("A few sentences about who you are and how you write. Every suggestion gets this note.").color(MUTED));
+            ui.add(
+                egui::TextEdit::multiline(&mut self.cfg.about_you)
+                    .hint_text("I'm an architect in Lusaka. I write short, friendly messages in English and use British spelling.")
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY)
+                    .char_limit(400),
+            );
+            ui.label(RichText::new(format!("{} of 400 characters. Short notes work best.", self.cfg.about_you.chars().count())).small().color(MUTED));
+        });
+
+        ui.add_space(6.0);
+        card(ui, |ui| {
+            ui.label(RichText::new("Notes for one app").strong());
+            ui.label(RichText::new("Added to the note above in that app only, like \"Reply in English\" for WhatsApp or \"Formal, for clients\" for Outlook.").color(MUTED));
+            ui.horizontal_wrapped(|ui| {
+                let combo = egui::ComboBox::from_id_salt("note_app")
+                    .width(180.0)
+                    .selected_text(if self.note_app.is_empty() { "Pick an open app".to_string() } else { self.note_app.clone() })
+                    .show_ui(ui, |ui| {
+                        let mut picked = None;
+                        for a in &self.running_apps {
+                            if ui.selectable_label(false, a).clicked() {
+                                picked = Some(a.clone());
+                            }
+                        }
+                        picked
+                    });
+                if combo.response.clicked() {
+                    self.running_apps = system::running_apps();
+                }
+                if let Some(Some(a)) = combo.inner {
+                    self.note_app = a;
+                }
+                ui.add(egui::TextEdit::singleline(&mut self.note_text).hint_text("Reply in English").desired_width(220.0).char_limit(300));
+                let app = self.note_app.trim().to_lowercase();
+                let ok = !app.is_empty() && !self.note_text.trim().is_empty();
+                if ui.add_enabled(ok, egui::Button::new("Add note")).clicked() {
+                    let app = if app.ends_with(".exe") { app } else { format!("{app}.exe") };
+                    self.cfg.app_notes.insert(app, self.note_text.trim().to_string());
+                    self.note_text.clear();
+                    self.note_app.clear();
+                }
+            });
+            let mut remove = None;
+            for (app, note) in &self.cfg.app_notes {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(app).strong());
+                    ui.label(note);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Remove").clicked() {
+                            remove = Some(app.clone());
+                        }
+                    });
+                });
+            }
+            if let Some(a) = remove {
+                self.cfg.app_notes.remove(&a);
+            }
+        });
+
+        ui.add_space(6.0);
+        card(ui, |ui| {
+            let mut on = self.cfg.learning;
+            if toggle_row(
+                ui,
+                "Learn from what you type",
+                "Keeps sentences you finish (5 to 40 words) and shows the model a few similar ones, so it picks up your names, phrases and tone. Skips anything that looks like a password, code, number, email or link.",
+                &mut on,
+            ) {
+                self.cfg.learning = on;
+                if on {
+                    self.kept = crate::memory::count();
+                }
+            }
+            ui.label(
+                RichText::new("Kept encrypted in your Windows account on this PC. Nothing is uploaded.")
+                    .small()
+                    .color(MUTED),
+            );
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(match self.kept {
+                    0 => "Nothing learned yet.".to_string(),
+                    1 => "1 sentence learned.".to_string(),
+                    n => format!("{n} sentences learned."),
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.confirm_forget {
+                        if ui.button(RichText::new("Yes, forget it all").color(BAD)).clicked() {
+                            crate::memory::forget();
+                            system::notify_reload();
+                            self.kept = 0;
+                            self.confirm_forget = false;
+                        }
+                        if ui.button("Keep it").clicked() {
+                            self.confirm_forget = false;
+                        }
+                    } else if ui.add_enabled(self.kept > 0, egui::Button::new("Forget what it learned")).clicked() {
+                        self.confirm_forget = true;
+                    }
+                });
+            });
+        });
     }
 
     fn apps(&mut self, ui: &mut egui::Ui) {
@@ -904,7 +1033,7 @@ pub fn selftest() -> Result<(), String> {
         }
         Ok(())
     };
-    run(Mode::Settings, &[Page::Home, Page::Apps, Page::Model, Page::Shortcuts, Page::About])?;
+    run(Mode::Settings, &[Page::Home, Page::You, Page::Apps, Page::Model, Page::Shortcuts, Page::About])?;
     run(Mode::Installer, &[Page::Home])?;
     Ok(())
 }
@@ -934,6 +1063,7 @@ impl App {
                 ui.add_space(14.0);
                 for (p, icon, label) in [
                     (Page::Home, "🏠", "Home"),
+                    (Page::You, "👤", "You"),
                     (Page::Apps, "📋", "Apps"),
                     (Page::Model, "✨", "Model"),
                     (Page::Shortcuts, "⌨", "Shortcuts"),
@@ -972,6 +1102,7 @@ impl App {
                 ui.add_space(8.0);
                 match self.page {
                     Page::Home => self.home(ui, ctx),
+                    Page::You => self.you(ui),
                     Page::Apps => self.apps(ui),
                     Page::Model => self.model(ui, ctx),
                     Page::Shortcuts => self.shortcuts(ui),
@@ -980,8 +1111,10 @@ impl App {
             });
         });
 
-        // Save once a slider drag or click is finished, not on every frame of it.
-        if !ctx.input(|i| i.pointer.any_down()) {
+        // Save once a slider drag or click is finished, not on every frame of it,
+        // and once you leave a text box, not on every key.
+        let typing = ctx.memory(|m| m.focused().is_some());
+        if !ctx.input(|i| i.pointer.any_down()) && !typing {
             self.save_if_changed();
         }
     }

@@ -30,6 +30,12 @@ pub struct Config {
     pub excluded_apps: Vec<String>,
     /// Tell the model which app and window the text is in.
     pub app_context: bool,
+    /// Learn from sentences you finish typing (kept encrypted on this PC). Off unless you turn it on.
+    pub learning: bool,
+    /// A few sentences about you, given with every suggestion.
+    pub about_you: String,
+    /// Notes for single apps, keyed by program name ("whatsapp.exe").
+    pub app_notes: std::collections::BTreeMap<String, String>,
     /// Font used to draw suggestions.
     pub font: String,
 }
@@ -59,8 +65,22 @@ impl Default for Config {
                 "ghostwrite.exe".into(),
             ],
             app_context: true,
+            learning: false,
+            about_you: String::new(),
+            app_notes: Default::default(),
             font: "Segoe UI".into(),
         }
+    }
+}
+
+impl Config {
+    /// The note for one app, matched by program name without caring about case.
+    pub fn note_for(&self, app_exe: &str) -> String {
+        self.app_notes
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(app_exe))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
     }
 }
 

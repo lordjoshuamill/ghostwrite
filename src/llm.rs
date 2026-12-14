@@ -59,8 +59,10 @@ impl Llm {
     }
 
     /// A suggestion for the text before the caret, typed in `app_exe` under `window_title`.
-    pub fn complete(&self, before_caret: &str, app_exe: &str, window_title: &str) -> Option<String> {
-        let prompt = crate::text::build_prompt(app_exe, window_title, before_caret, self.cfg.app_context);
+    pub fn complete(&self, before_caret: &str, app_exe: &str, window_title: &str, examples: &[String]) -> Option<String> {
+        let app_note = self.cfg.note_for(app_exe);
+        let extras = crate::text::Extras { about_you: &self.cfg.about_you, app_note: &app_note, examples };
+        let prompt = crate::text::build_prompt(app_exe, window_title, before_caret, self.cfg.app_context, &extras);
         let raw = self.generate(&prompt)?;
         let cleaned = crate::text::clean(before_caret, &raw, self.cfg.max_words)?;
         let polished = crate::text::polish(before_caret, &cleaned);

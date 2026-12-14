@@ -97,6 +97,7 @@ To update, download the new Ghostwrite.exe and double-click it: the same window 
 
 **The app window:** opens on first run, and whenever you click the tray icon or run ghostwrite.exe again. It has:
 - **Home:** on/off switch, checks that Ghostwrite, Ollama and the model are ready (with a Download button), words completed, and a box to try suggestions
+- **You:** a short note about you that every suggestion gets, notes for single apps (like "Reply in English" for WhatsApp), and learning: when turned on, it keeps sentences you finish, encrypted with your Windows account, and shows the model a few similar ones. "Forget what it learned" deletes them.
 - **Apps:** turn Ghostwrite off in chosen apps (pick from open apps or type a name)
 - **Model:** pick a downloaded model, download recommended Qwen models with progress, and tune wait time, suggestion length and creativity
 - **Shortcuts:** the keys
@@ -145,7 +146,9 @@ rustc --edition 2021 --test src/text.rs -o text_tests && ./text_tests
 - `src/main.rs`: hooks, overlay window, tray, accept logic, worker loop
 - `src/uia.rs`: UI Automation reads, caret position, password and read-only checks
 - `src/llm.rs`: Ollama client
-- `src/text.rs`: suggestion clean-up, next-word split, reuse while typing along (with tests)
+- `src/text.rs`: the prompt, suggestion clean-up, next-word split, reuse while typing along (with tests)
+- `src/learn.rs`: which finished sentences learning keeps and which ones fit what you're typing (with tests)
+- `src/memory.rs`: saves learned sentences encrypted with Windows DPAPI
 - `src/config.rs`: settings, word stats and log file
 - `src/settings_ui.rs`: the app window (egui), run as `ghostwrite.exe --settings`
 - `src/system.rs`: start with Windows, finding the running app, app list

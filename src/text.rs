@@ -85,10 +85,67 @@ pub fn next_word(s: &str) -> (String, String) {
     (s[..idx].to_string(), s[idx..].to_string())
 }
 
+/// Extra things placed before the typed text: a note the person wrote about
+/// themselves, a note for this app, and sentences learning kept.
+#[derive(Default)]
+pub struct Extras<'a> {
+    pub about_you: &'a str,
+    pub app_note: &'a str,
+    pub examples: &'a [String],
+}
+
 /// Builds what the model continues. Base models continue documents, so a short
 /// line saying where the text is being typed steers them toward the right kind of
-/// writing (an email, a chat message, notes) without asking them anything.
-pub fn build_prompt(app_exe: &str, window_title: &str, before: &str, with_context: bool) -> String {
+/// writing (an email, a chat message, notes) without asking them anything. The
+/// notes and earlier sentences go first, written as plain facts about the writer,
+/// because a base model reads them as context rather than as orders.
+pub fn build_prompt(app_exe: &str, window_title: &str, before: &str, with_context: bool, extras: &Extras) -> String {
+    let main = build_prompt_inner(app_exe, window_title, before, with_context);
+    let mut p = String::new();
+    let about = one_line(extras.about_you, 400);
+    if !about.is_empty() {
+        p.push_str("About the writer: ");
+        p.push_str(&about);
+        p.push('\n');
+    }
+    let note = one_line(extras.app_note, 300);
+    if !note.is_empty() {
+        let app = friendly_app_name(app_exe);
+        if app.is_empty() {
+            p.push_str("Note: ");
+        } else {
+            p.push_str(&format!("When writing in {app}: "));
+        }
+        p.push_str(&note);
+        p.push('\n');
+    }
+    if !extras.examples.is_empty() {
+        if !p.is_empty() {
+            p.push('\n');
+        }
+        p.push_str("Some sentences this person wrote earlier:\n");
+        for e in extras.examples {
+            p.push_str("- ");
+            p.push_str(e);
+            p.push('\n');
+        }
+    }
+    if p.is_empty() {
+        return main;
+    }
+    p.push('\n');
+    p.push_str(&main);
+    p
+}
+
+/// Joins lines with spaces and caps the length, so a long note can't crowd out
+/// the text being typed.
+fn one_line(s: &str, max_chars: usize) -> String {
+    let joined = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    joined.chars().take(max_chars).collect()
+}
+
+fn build_prompt_inner(app_exe: &str, window_title: &str, before: &str, with_context: bool) -> String {
     if !with_context {
         return before.to_string();
     }
@@ -136,7 +193,7 @@ pub fn polish(before: &str, suggestion: &str) -> Option<String> {
         return None;
     }
     let lower = s.to_lowercase();
-    for bad in ["<|", "user:", "assistant:", "###", "http", "```", "text typed in", "\u{fffd}"] {
+    for bad in ["<|", "user:", "assistant:", "###", "http", "```", "text typed in", "this person wrote", "\u{fffd}"] {
         if lower.contains(bad) {
             return None;
         }
@@ -223,11 +280,26 @@ mod tests {
 
     #[test]
     fn prompt_has_app_context() {
-        let p = build_prompt("outlook.exe", "Re: Invoice", "Hi Sarah,", true);
+        let none = Extras::default();
+        let p = build_prompt("outlook.exe", "Re: Invoice", "Hi Sarah,", true, &none);
         assert_eq!(p, "Text typed in Outlook (\"Re: Invoice\"):\n\nHi Sarah,");
-        assert_eq!(build_prompt("x.exe", "t", "abc", false), "abc");
+        assert_eq!(build_prompt("x.exe", "t", "abc", false, &none), "abc");
         assert_eq!(friendly_app_name("chrome.exe"), "a web browser");
         assert_eq!(friendly_app_name("myapp.exe"), "Myapp");
+        let ex = vec!["We ship on Fridays.".to_string()];
+        let p = build_prompt("notepad.exe", "", "Hi", true, &Extras { examples: &ex, ..Default::default() });
+        assert_eq!(p, "Some sentences this person wrote earlier:\n- We ship on Fridays.\n\nText typed in Notepad:\n\nHi");
+        let p = build_prompt(
+            "whatsapp.exe",
+            "",
+            "Hi",
+            true,
+            &Extras { about_you: "I'm an architect.\nI keep it short.", app_note: "Reply in English", examples: &ex },
+        );
+        assert_eq!(
+            p,
+            "About the writer: I'm an architect. I keep it short.\nWhen writing in WhatsApp: Reply in English\n\nSome sentences this person wrote earlier:\n- We ship on Fridays.\n\nText typed in WhatsApp:\n\nHi"
+        );
     }
 
     #[test]

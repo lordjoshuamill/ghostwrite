@@ -4,10 +4,12 @@
 //! - main: message loop, keyboard and mouse hooks, the ghost-text overlay, the tray icon.
 //! - worker: UI Automation reads and model requests, so the hooks never block.
 
-#![windows_subsystem = "windows"]
+#![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod config;
 mod install;
+mod learn;
+mod memory;
 mod llm;
 mod settings_ui;
 mod system;
@@ -199,6 +201,10 @@ fn worker(mut cfg: config::Config, rx: std::sync::mpsc::Receiver<u64>) {
     let mut llm = llm::Llm::new(cfg.clone());
     llm.warm_up();
     let mut cfg_version = CFG_VERSION.load(Ordering::SeqCst);
+    // What learning has kept so far (only read and written when learning is on).
+    let mut mem = if cfg.learning { memory::load() } else { learn::Memory::default() };
+    let mut unsaved = 0usize;
+    let mut last_save = std::time::Instant::now();
 
     // Last prediction, so typing along with a suggestion doesn't call the model again.
     let mut last_ctx = String::new();
@@ -222,6 +228,10 @@ fn worker(mut cfg: config::Config, rx: std::sync::mpsc::Receiver<u64>) {
                 last_ctx.clear();
                 last_sugg.clear();
             }
+            // Read the saved file again, so "Forget what it learned" in the app
+            // window also clears what this copy holds. Turning learning off drops it.
+            mem = if new_cfg.learning { memory::load() } else { learn::Memory::default() };
+            unsaved = 0;
             cfg = new_cfg;
             llm = llm::Llm::new(cfg.clone());
             if model_changed {
@@ -246,11 +256,24 @@ fn worker(mut cfg: config::Config, rx: std::sync::mpsc::Receiver<u64>) {
             continue;
         }
 
+        let examples = if cfg.learning {
+            if mem.observe(&info.before, &info.process) > 0 {
+                unsaved += 1;
+            }
+            if unsaved > 0 && (unsaved >= 3 || last_save.elapsed().as_secs() > 30) {
+                memory::save(&mem);
+                unsaved = 0;
+                last_save = std::time::Instant::now();
+            }
+            mem.relevant(&info.before, &info.process, 3)
+        } else {
+            Vec::new()
+        };
         let reused = text::reuse(&last_ctx, &last_sugg, &info.before);
         let sugg = match reused {
             Some(s) => s,
             None => {
-                let Some(s) = llm.complete(&info.before, &info.process, &info.window_title) else {
+                let Some(s) = llm.complete(&info.before, &info.process, &info.window_title, &examples) else {
                     config::log(&format!("no suggestion: the model returned nothing ({})", info.process));
                     continue;
                 };
