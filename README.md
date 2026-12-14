@@ -89,17 +89,29 @@ Tab ► types next word (SendInput) ► worker re-shows the rest at the new care
 
 ## 4. Run it on Windows
 
+**Quick setup:** get the `ghostwrite-windows` download (from the latest "Build for Windows" run on GitHub, under Actions, or from ghostwrite.zip), unzip it, and double-click `setup.cmd`. It:
+
+1. Installs Ollama with winget if you don't have it (winget shows its own terms to accept)
+2. Downloads the `qwen2.5:1.5b` model (about 1 GB, once)
+3. Copies Ghostwrite to `%LOCALAPPDATA%\Ghostwrite`, asks whether to start it with Windows, and starts it
+
+Windows SmartScreen may warn because the exe is unsigned: choose "More info" then "Run anyway". To remove it later, run `setup.cmd uninstall` from a terminal.
+
+**Manual setup:**
+
 1. Install Ollama for Windows from ollama.com, then in a terminal:
    ```
    ollama pull qwen2.5:1.5b
    ```
-2. Run `ghostwrite.exe` (in the `bin` folder, or build it yourself, below). A tray icon appears. Windows SmartScreen may warn because the exe is unsigned: choose "More info" then "Run anyway".
-3. Open Notepad and type a sentence, then pause. Grey text appears after the caret.
-   - **Tab**: accept the next word
-   - **` (key above Tab)**: accept the whole suggestion
-   - **Esc**: dismiss
-   - **Ctrl + `**: ask for a suggestion now
-4. Settings: tray icon, "Open settings file". Restart Ghostwrite after editing. File: `%APPDATA%\Ghostwrite\config.json`. Errors are logged to `ghostwrite.log` in the same folder (typed text is never logged).
+2. Run `ghostwrite.exe`. A tray icon appears.
+
+**Using it:** open Notepad, type a sentence, then pause. Grey text appears after the caret.
+- **Tab**: accept the next word
+- **` (key above Tab)**: accept the whole suggestion
+- **Esc**: dismiss
+- **Ctrl + `**: ask for a suggestion now
+
+Settings: tray icon, "Open settings file". Restart Ghostwrite after editing. File: `%APPDATA%\Ghostwrite\config.json`. Errors are logged to `ghostwrite.log` in the same folder (typed text is never logged).
 
 ### Build from source
 
@@ -128,3 +140,5 @@ rustc --edition 2021 --test src/text.rs -o text_tests && ./text_tests
 - `src/llm.rs`: Ollama client
 - `src/text.rs`: suggestion clean-up, next-word split, reuse while typing along (with tests)
 - `src/config.rs`: settings and log file
+- `setup.cmd` / `setup.ps1`: one-step installer
+- `.github/workflows/build.yml`: builds, tests and smoke-runs the exe on a Windows machine for every push
