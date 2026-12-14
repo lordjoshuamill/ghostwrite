@@ -16,6 +16,7 @@ mod ui_kit;
 mod system;
 mod text;
 mod uia;
+mod update;
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
@@ -40,6 +41,12 @@ const WM_APP_TRAY: u32 = WM_APP + 7;
 
 const TIMER_DEBOUNCE: usize = 1;
 const TIMER_WATCH: usize = 2;
+/// A moment after a key, check whether the shown suggestion still fits.
+const TIMER_QUICK: usize = 3;
+/// Steps the fade-in of a new suggestion.
+const TIMER_FADE: usize = 4;
+/// Hides a suggestion that no longer fits (wparam = generation).
+const WM_APP_HIDE_IF: u32 = WM_APP + 8;
 
 const MENU_TOGGLE: usize = 100;
 const MENU_CONFIG: usize = 101;
@@ -56,7 +63,11 @@ static VISIBLE: AtomicBool = AtomicBool::new(false);
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 static STATE: OnceLock<Mutex<Shown>> = OnceLock::new();
-static WORKER: OnceLock<Mutex<Sender<u64>>> = OnceLock::new();
+/// Requests for the worker: a generation, and whether it is a quick check that
+/// only follows the shown suggestion as you type (no model call).
+static WORKER: OnceLock<Mutex<Sender<(u64, bool)>>> = OnceLock::new();
+/// Current overlay opacity, for the fade-in.
+static ALPHA: AtomicU64 = AtomicU64::new(255);
 static CFG: OnceLock<RwLock<config::Config>> = OnceLock::new();
 static CFG_VERSION: AtomicU64 = AtomicU64::new(0);
 /// Counts accepts, so the worker knows to wait for the app to show the typed text.
@@ -111,6 +122,23 @@ fn main() {
         let _ = settings_ui::run(settings_ui::Mode::Settings);
         return;
     }
+    if has("--install-silent") {
+        // Started by the in-app updater: install over the old copy, keeping the
+        // desktop icon and start-with-Windows as they were, then reopen the window.
+        let desktop = install::desktop_shortcut().map(|p| p.exists()).unwrap_or(true);
+        let autostart = system::autostart_enabled();
+        match install::install(desktop, autostart) {
+            Ok(()) => {
+                config::log(&format!("updated to {}", system::version()));
+                let _ = std::process::Command::new(install::installed_exe()).arg("--settings").spawn();
+            }
+            Err(e) => {
+                config::log(&format!("update failed: {e}"));
+                system::error_box("Ghostwrite", &format!("The update couldn't be installed: {e}"));
+            }
+        }
+        return;
+    }
     if has("--install-window") {
         let _ = settings_ui::run(settings_ui::Mode::Installer);
         return;
@@ -139,7 +167,7 @@ fn main() {
     }
 
     // Worker thread: owns UI Automation and the model client.
-    let (tx, rx) = channel::<u64>();
+    let (tx, rx) = channel::<(u64, bool)>();
     WORKER.set(Mutex::new(tx)).ok();
     let wcfg = cfg.clone();
     std::thread::spawn(move || worker(wcfg, rx));
@@ -197,7 +225,7 @@ fn main() {
 
 // ---------------------------------------------------------------- worker ---
 
-fn worker(mut cfg: config::Config, rx: std::sync::mpsc::Receiver<u64>) {
+fn worker(mut cfg: config::Config, rx: std::sync::mpsc::Receiver<(u64, bool)>) {
     let reader = match uia::Reader::new() {
         Ok(r) => r,
         Err(e) => {
@@ -218,10 +246,11 @@ fn worker(mut cfg: config::Config, rx: std::sync::mpsc::Receiver<u64>) {
     let mut last_sugg = String::new();
     let mut seen_accept = ACCEPT_SEQ.load(Ordering::SeqCst);
 
-    while let Ok(mut gen) = rx.recv() {
+    while let Ok((mut gen, mut quick)) = rx.recv() {
         // Only the newest request matters.
-        while let Ok(g) = rx.try_recv() {
+        while let Ok((g, q)) = rx.try_recv() {
             gen = g;
+            quick = q;
         }
         if gen != GENERATION.load(Ordering::SeqCst) || !ENABLED.load(Ordering::SeqCst) {
             continue;
@@ -281,6 +310,24 @@ fn worker(mut cfg: config::Config, rx: std::sync::mpsc::Receiver<u64>) {
             if gen != GENERATION.load(Ordering::SeqCst) {
                 continue;
             }
+        }
+        if quick {
+            // Typing through a shown suggestion: keep the part that still fits,
+            // without asking the model. Anything else hides it until the pause.
+            match text::reuse(&last_ctx, &last_sugg, &info.before) {
+                Some(s) if gen == GENERATION.load(Ordering::SeqCst) => {
+                    {
+                        let mut st = state();
+                        st.text = s;
+                        st.anchor = Some(info.anchor);
+                        st.caret_at_show = uia::system_caret();
+                        st.fg_at_show = unsafe { GetForegroundWindow().0 as isize };
+                    }
+                    post(WM_APP_SHOW, gen as usize);
+                }
+                _ => post(WM_APP_HIDE_IF, gen as usize),
+            }
+            continue;
         }
         if cfg.excluded_apps.iter().any(|a| a.eq_ignore_ascii_case(&info.process)) {
             config::log(&format!("no suggestion: {} is on the excluded list", info.process));
@@ -342,9 +389,13 @@ fn worker(mut cfg: config::Config, rx: std::sync::mpsc::Receiver<u64>) {
 }
 
 fn request_suggestion() {
+    send_request(false);
+}
+
+fn send_request(quick: bool) {
     let gen = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     if let Some(tx) = WORKER.get() {
-        let _ = tx.lock().unwrap().send(gen);
+        let _ = tx.lock().unwrap().send((gen, quick));
     }
 }
 
@@ -484,13 +535,39 @@ fn accept(all: bool) {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_APP_ACTIVITY => {
-            hide();
             GENERATION.fetch_add(1, Ordering::SeqCst); // cancel anything in flight
+            if wparam.0 == 1 && VISIBLE.load(Ordering::SeqCst) {
+                // Keep the grey text up while you type through it. The key
+                // reaches the app just after this, so check a moment later.
+                SetTimer(hwnd, TIMER_QUICK, 20, None);
+            } else {
+                hide();
+            }
             if wparam.0 == 1 {
                 let ms = cfg().debounce_ms;
                 SetTimer(hwnd, TIMER_DEBOUNCE, ms, None);
             } else {
                 let _ = KillTimer(hwnd, TIMER_DEBOUNCE);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_QUICK => {
+            let _ = KillTimer(hwnd, TIMER_QUICK);
+            send_request(true);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_FADE => {
+            let a = (ALPHA.load(Ordering::SeqCst) + 52).min(255);
+            ALPHA.store(a, Ordering::SeqCst);
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), a as u8, LWA_ALPHA);
+            if a >= 255 {
+                let _ = KillTimer(hwnd, TIMER_FADE);
+            }
+            LRESULT(0)
+        }
+        WM_APP_HIDE_IF => {
+            if wparam.0 as u64 == GENERATION.load(Ordering::SeqCst) {
+                hide();
             }
             LRESULT(0)
         }
@@ -652,6 +729,13 @@ unsafe fn show(hwnd: HWND) {
             (r.left.max(0), (r.bottom + 2).min(screen_h - h - 48), h)
         }
     };
+    // A new suggestion fades in over about 75 ms; one you're typing through
+    // just updates in place.
+    if !VISIBLE.load(Ordering::SeqCst) {
+        ALPHA.store(52, Ordering::SeqCst);
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 52, LWA_ALPHA);
+        SetTimer(hwnd, TIMER_FADE, 15, None);
+    }
     let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, size.cx + 2 * pad, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     let _ = InvalidateRect(hwnd, None, true);
     VISIBLE.store(true, Ordering::SeqCst);

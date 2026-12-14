@@ -46,7 +46,7 @@ impl Default for Config {
             enabled: true,
             ollama_url: "http://127.0.0.1:11434".into(),
             model: "qwen2.5:0.5b-base".into(),
-            debounce_ms: 180,
+            debounce_ms: 100,
             context_chars: 600,
             min_context_chars: 10,
             max_words: 8,
@@ -161,6 +161,10 @@ fn migrate(mut c: Config) -> Config {
     }
     if c.min_context_chars == 6 {
         c.min_context_chars = 10;
+    }
+    // Suggestions keep up as you type now, so the pause before one can be shorter.
+    if c.debounce_ms == 180 {
+        c.debounce_ms = 100;
     }
     c
 }

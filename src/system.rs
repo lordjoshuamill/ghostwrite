@@ -179,8 +179,6 @@ pub fn version() -> String {
     format!("{} (build {})", env!("CARGO_PKG_VERSION"), env!("GHOSTWRITE_BUILD"))
 }
 
-/// Where new builds are published (GitHub Releases of the private repo; needs your GitHub sign-in).
-pub const RELEASES_URL: &str = "https://github.com/lordjoshuamill/ghostwrite/releases/latest";
 
 // ------------------------------------------------- web-based apps (WebView2) ---
 //
