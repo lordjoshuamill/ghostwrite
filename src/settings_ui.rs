@@ -1272,27 +1272,40 @@ impl App {
                 let left = ui.cursor().left();
                 let w = ui.available_width();
                 let slot = ui.painter().add(egui::Shape::Noop);
+                let selected = k == self.lib_sel;
                 row_icon(ui, if self.lib_source == 0 { Icon::Cube } else { Icon::Sparkle }, title, sub, |ui| {
+                    // The action shows only on the row you're on, as in Raycast;
+                    // the other rows stay quiet.
                     if in_use {
                         badge(ui, "In use", p.accent);
                     } else if installed {
-                        if secondary(ui, "Use").clicked() {
+                        if selected && text_button(ui, "Use").clicked() {
                             use_model = Some(name.clone());
+                        } else if !selected {
+                            badge(ui, "Downloaded", p.ok);
                         }
                     } else if this_pulling {
                         let d = self.pulling.as_ref().map(|x| x.1).unwrap_or(0.0);
-                        ui.label(small_muted(format!("{:.0}%", d * 100.0)));
-                    } else if ui.add_enabled_ui(can_pull, |ui| secondary(ui, "Download")).inner.clicked() {
-                        pull = Some(name.clone());
+                        accessory(ui, &format!("{:.0}%", d * 100.0), p.accent);
+                    } else if selected {
+                        if can_pull {
+                            if text_button(ui, "Download").clicked() {
+                                pull = Some(name.clone());
+                            }
+                        } else if self.ollama_up != Some(true) {
+                            accessory(ui, "Open Ollama to download", p.muted);
+                        }
                     }
-                    ui.label(small_muted(size.clone()));
-                    for t in tags.iter().rev() {
-                        let col = match *t {
-                            "Recommended" => p.accent,
-                            "Heavy" => p.warn,
-                            _ => p.ok,
-                        };
-                        tag(ui, t, col);
+                    // Details as one quiet line: "Fast · Tiny · 292 MB".
+                    let mut bits: Vec<&str> = tags.iter().copied().filter(|t| *t != "Recommended").collect();
+                    if !size.is_empty() {
+                        bits.push(size.as_str());
+                    }
+                    if !bits.is_empty() {
+                        accessory(ui, &bits.join("  ·  "), p.muted);
+                    }
+                    if tags.contains(&"Recommended") {
+                        accessory(ui, "Recommended", p.accent);
                     }
                 });
                 let rect = egui::Rect::from_min_max(egui::pos2(left, top), egui::pos2(left + w, ui.cursor().top()));
@@ -1302,7 +1315,7 @@ impl App {
                 }
                 if k == self.lib_sel {
                     // A neutral highlight, as in Raycast, instead of a blue block.
-                    let tint = if dark() { Color32::from_white_alpha(12) } else { Color32::from_black_alpha(9) };
+                    let tint = if dark() { Color32::from_white_alpha(3) } else { Color32::from_black_alpha(5) };
                     ui.painter().set(slot, egui::Shape::rect_filled(rect.expand2(egui::vec2(10.0, -2.0)), 10.0, tint));
                 }
                 if enter && k == self.lib_sel {
@@ -1318,12 +1331,13 @@ impl App {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.add_space(6.0);
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(small_muted("Move"));
                 keycap(ui, "↑");
                 keycap(ui, "↓");
-                ui.label(small_muted("to move"));
-                ui.add_space(8.0);
+                ui.add_space(10.0);
+                ui.label(small_muted("Download or use"));
                 keycap(ui, "Enter");
-                ui.label(small_muted("to download or use"));
                 if self.ollama_up == Some(false) {
                     ui.add_space(8.0);
                     ui.label(small_muted("· Open Ollama to download models"));
@@ -1695,11 +1709,13 @@ impl App {
                     ui.label(RichText::new(state).size(13.0).color(p.text));
                     ui.label(small_muted(format!("·  {}", self.cfg.model)));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(small_muted("Take it all"));
+                        // Raycast's way: the action's name, then its key.
+                        ui.spacing_mut().item_spacing.x = 6.0;
                         keycap(ui, "`");
-                        ui.add_space(10.0);
-                        ui.label(small_muted("Take a word"));
+                        ui.label(small_muted("Take it all"));
+                        ui.add_space(12.0);
                         keycap(ui, "Tab");
+                        ui.label(small_muted("Take a word"));
                     });
                 });
             });

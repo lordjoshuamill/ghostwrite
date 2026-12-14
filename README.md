@@ -1,10 +1,51 @@
-# Ghostwrite (placeholder name)
+<p align="center">
+  <img src="assets/icon-256.png" width="96" alt="Ghostwrite logo, a white pixel ghost">
+</p>
 
-AI autocomplete that works in any text field on Windows, powered by a local model through Ollama. Grey "ghost" text appears after your caret as you type. Press Tab to take the next word.
+<h1 align="center">Ghostwrite</h1>
 
-**Status:** the Windows exe builds cleanly and the text logic passes its tests, but it has not yet been run on a real Windows PC (it was built on Linux, and Wine would not start there). Expect some per-app tuning on first runs.
+<p align="center">
+  AI suggestions as you type, in almost any app on Windows.<br>
+  The model runs on your own PC through Ollama, so nothing you type leaves it.
+</p>
 
-"Ghostwrite" is a working name only. It is an original app written from scratch. No code, binaries, assets or branding from Cotypist are used.
+<p align="center">
+  <a href="https://github.com/lordjoshuamill/ghostwrite/releases/latest"><b>Download the latest build</b></a>
+</p>
+
+![Grey suggestion text after the caret, with a small tab key](docs/hero.png)
+
+## What it does
+
+- **Suggests as you type:** pause for a moment and grey text appears after your caret. Tab takes the next word, the key above Tab takes it all, Esc hides it.
+- **Fixes typos:** finish a word and a clear typo is corrected. Backspace straight after puts your word back.
+- **Sounds like you:** an optional note about you, notes for single apps, and opt-in learning that stays encrypted on your PC.
+- **A model library in the app:** hand-picked small open models and a search of Hugging Face, with pause, resume and cancel for downloads.
+- **Private:** no account, no cloud, no tracking. Password boxes are skipped.
+- **Updates itself:** one click in the app downloads the new build and checks it against the published file.
+
+## The app
+
+| | |
+|---|---|
+| ![Home, dark](docs/home-dark.png) | ![Model library, dark](docs/model-library.png) |
+| **Home:** where things stand, words completed and a place to try it | **Model:** the model in use, the library and how suggestions behave |
+| ![Welcome walkthrough](docs/welcome.png) | ![General settings, light](docs/general-light.png) |
+| **Welcome:** a short walkthrough on first open | **General:** appearance, start with Windows, typos and updates |
+
+Light and dark follow Windows, or you can pick one in General.
+
+## Get started
+
+1. Download **Ghostwrite.zip** from the [latest release](https://github.com/lordjoshuamill/ghostwrite/releases/latest), open it and double-click **Ghostwrite.exe**. Windows may warn because the exe isn't signed yet: choose "More info", then "Run anyway".
+2. Click **Install Ghostwrite**. The welcome walkthrough then helps you get [Ollama](https://ollama.com/download) and the writing model.
+3. Open Notepad, type a sentence and pause.
+
+"Ghostwrite" is a working name. It's an original app written from scratch, with no code, binaries, assets or branding from Cotypist.
+
+---
+
+The rest of this page is the research and the plan the app was built from.
 
 ## 1. How Cotypist works (from public sources)
 
@@ -89,21 +130,21 @@ Tab ► types next word (SendInput) ► worker re-shows the rest at the new care
 
 ## 4. Run it on Windows
 
-1. Download **Ghostwrite.exe** (from the latest "Build for Windows" run on GitHub, under Actions, or from the project folder) and double-click it. Windows SmartScreen may warn because the exe is unsigned: choose "More info" then "Run anyway".
+1. Download **Ghostwrite.exe** from the [latest release](https://github.com/lordjoshuamill/ghostwrite/releases/latest) and double-click it. Windows SmartScreen may warn because the exe is unsigned: choose "More info" then "Run anyway".
 2. In the install window, choose whether you want a desktop icon and to start with Windows, then click **Install Ghostwrite**. It copies itself to `%LOCALAPPDATA%\Ghostwrite`, adds desktop and Start menu shortcuts, and appears in Windows Settings > Apps.
 3. Open Ghostwrite. If Ollama is missing, the Home page has a **Get Ollama** button; once Ollama runs, a **Download** button gets the model.
 
-To update, download the new Ghostwrite.exe and double-click it: the same window says **Update Ghostwrite**. To uninstall, use Windows Settings > Apps > Ghostwrite, or General > Uninstall in the app.
+To update, click **Update now** in the app when a new build is ready (General > Updates checks too). Builds 29 and older can't update themselves, so download the new Ghostwrite.exe once and double-click it: the same window says **Update Ghostwrite**. To uninstall, use Windows Settings > Apps > Ghostwrite, or General > Uninstall in the app.
 
 **The app window:** opens on first run, and whenever you click the tray icon or run ghostwrite.exe again. It has:
+- **Welcome:** five short steps on first open: what Ghostwrite does, how to take a suggestion, getting Ollama and the model, a few choices, and a first try
 - **Home:** on/off switch, checks that Ghostwrite, Ollama and the model are ready (with a Download button), words completed, and a box to try suggestions
 - **You:** a short note about you that every suggestion gets, notes for single apps (like "Reply in English" for WhatsApp), and learning: when turned on, it keeps sentences you finish, encrypted with your Windows account, and shows the model a few similar ones. "Forget what it learned" deletes them.
 - **Apps:** turn Ghostwrite off in chosen apps (pick from open apps or type a name)
-- **Model:** pick a downloaded model, download recommended Qwen models with progress, and tune wait time, suggestion length and creativity
+- **Model:** pick or delete a downloaded model; a library of hand-picked open models and a Hugging Face search, with pause, resume and cancel; and wait time, suggestion length and creativity
 - **Shortcuts:** the keys
-- **General:** start with Windows, open the log and settings files, privacy note
+- **General:** appearance, start with Windows, typo fixing, the welcome tour, updates, the log and settings files, privacy note
 
-![Ghostwrite home screen](docs/app-home.png)
 
 **Using it:** open Notepad, type a sentence, then pause. Grey text appears after the caret.
 - **Tab**: accept the next word
@@ -145,15 +186,19 @@ rustc --edition 2021 --test src/text.rs -o text_tests && ./text_tests
 
 - `src/main.rs`: hooks, overlay window, tray, accept logic, worker loop
 - `src/uia.rs`: UI Automation reads, caret position, password and read-only checks
-- `src/llm.rs`: Ollama client
+- `src/llm.rs`: Ollama client; reloads the model if Ollama stops answering
+- `src/net.rs`: the https client (Windows' own secure connections) for updates and the library
+- `src/library.rs`: the hand-picked models and the Hugging Face search
+- `src/update.rs`: finds, downloads, checks and installs a new build
 - `src/text.rs`: the prompt, suggestion clean-up, next-word split, reuse while typing along (with tests)
 - `src/spell.rs`: autocorrect with the spell checker built into Windows (ISpellChecker); `text::finished_word` and `text::pick_correction` decide what is safe to fix
 - `src/learn.rs`: which finished sentences learning keeps and which ones fit what you're typing (with tests)
 - `src/memory.rs`: saves learned sentences encrypted with Windows DPAPI
 - `src/config.rs`: settings, word stats and log file
 - `src/settings_ui.rs`: the app window (egui), run as `ghostwrite.exe --settings`
-- `src/ui_kit.rs`: the app's look: Inter typeface, light and dark colours that follow Windows, grouped panels, switches, buttons and sidebar icons
+- `src/ui_kit.rs`: the app's look: Inter typeface, light and dark colours, grouped panels, icon tiles, switches, sliders, text fields, pop-up menus and the pixel ghost logo
 - `src/system.rs`: start with Windows, finding the running app, app list
 - `src/install.rs`: install, update and uninstall (shortcuts, Settings > Apps entry)
 - `assets/`: the app icon, and the Inter typeface (SIL Open Font License, in `assets/fonts/OFL.txt`)
-- `.github/workflows/build.yml`: builds, tests and smoke-runs the exe on a Windows machine for every push
+- `docs/`: the pictures on this page
+- `.github/workflows/build.yml`: builds, tests and smoke-runs the exe on a Windows machine for every push, checks every page and the welcome walkthrough draw, checks the updater downloads a real release and the library can search, and publishes a release for every change to main

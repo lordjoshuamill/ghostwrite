@@ -633,8 +633,12 @@ pub fn segmented(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&str]) 
 }
 
 /// A small rounded label, like "On" or "In use".
+/// A quiet status: a small coloured dot and plain text, no box around it.
 pub fn badge(ui: &mut Ui, text: &str, color: Color32) {
-    pill(ui, text, FontId::new(12.5, semibold_family()), color, color.gamma_multiply(if dark() { 0.22 } else { 0.12 }), None, 9.0, 3.0, 20.0);
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(13.0), pal().muted);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(galley.size().x + 14.0, galley.size().y), Sense::hover());
+    ui.painter().circle_filled(Pos2::new(rect.left() + 3.5, rect.center().y), 3.5, color);
+    ui.painter().galley(Pos2::new(rect.left() + 14.0, rect.top()), galley, pal().muted);
 }
 
 /// Text in a rounded box, sized to fit, that never stretches with the row.
@@ -663,7 +667,8 @@ pub fn progress(ui: &mut Ui, done: f32) {
 /// A key cap, like "Tab".
 pub fn keycap(ui: &mut Ui, key: &str) {
     let p = pal();
-    pill(ui, key, FontId::new(13.0, semibold_family()), p.text, p.control, Some(Stroke::new(1.0_f32, p.hairline)), 9.0, 4.0, 6.0);
+    let fill = if dark() { Color32::from_white_alpha(5) } else { Color32::from_black_alpha(9) };
+    pill(ui, key, FontId::new(11.5, semibold_family()), p.text.gamma_multiply(0.75), fill, None, 6.0, 2.5, 5.0);
 }
 
 
@@ -717,23 +722,26 @@ pub fn slider(ui: &mut Ui, value: &mut f32, range: std::ops::RangeInclusive<f32>
 /// A text box drawn the Apple way: a soft rounded field, and a blue ring
 /// around it while you type.
 pub fn text_field(ui: &mut Ui, edit: egui::TextEdit<'_>) -> Response {
-    field_frame(ui, Margin::symmetric(11, 8), None, |ui| ui.add(edit.frame(false).margin(Margin::ZERO)))
+    field_frame(ui, Margin::symmetric(11, 8), None, None, |ui| ui.add(edit.frame(false).margin(Margin::ZERO)))
 }
 
 /// A search box with a magnifying glass.
 pub fn search_field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> Response {
     let edit = egui::TextEdit::singleline(text).hint_text(hint).desired_width(width - 48.0).frame(false).margin(Margin::ZERO);
-    field_frame(ui, Margin { left: 36, right: 12, top: 9, bottom: 9 }, Some(Icon::Search), |ui| ui.add(edit))
+    field_frame(ui, Margin { left: 36, right: 12, top: 9, bottom: 9 }, Some(Icon::Search), Some(width), |ui| ui.add(edit))
 }
 
-fn field_frame(ui: &mut Ui, margin: Margin, icon: Option<Icon>, add: impl FnOnce(&mut Ui) -> Response) -> Response {
+fn field_frame(ui: &mut Ui, margin: Margin, icon: Option<Icon>, width: Option<f32>, add: impl FnOnce(&mut Ui) -> Response) -> Response {
     let p = pal();
     let slot = ui.painter().add(egui::Shape::Noop);
     // In a row, a field would stretch to the row's full height, so it gets a
     // box of the size it had last frame instead.
     let (resp, r) = if ui.layout().is_horizontal() {
         let id = ui.id().with(("field", ui.next_auto_id()));
-        let size: Vec2 = ui.ctx().data(|d| d.get_temp(id)).unwrap_or(Vec2::new(220.0, 36.0));
+        let mut size: Vec2 = ui.ctx().data(|d| d.get_temp(id)).unwrap_or(Vec2::new(220.0, 36.0));
+        if let Some(w) = width {
+            size.x = w;
+        }
         let out = ui.allocate_ui_with_layout(size, Layout::top_down(Align::Min), |ui| egui::Frame::NONE.inner_margin(margin).show(ui, add));
         let r = out.inner.response.rect;
         ui.ctx().data_mut(|d| d.insert_temp(id, r.size()));
@@ -837,9 +845,28 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, tip: &str) -> Response {
     resp.on_hover_text(tip)
 }
 
-/// A small tag such as "Recommended" or "Fast".
-pub fn tag(ui: &mut Ui, text: &str, color: Color32) {
-    pill(ui, &text.to_uppercase(), FontId::new(10.5, semibold_family()), color, color.gamma_multiply(if dark() { 0.2 } else { 0.11 }), None, 7.0, 2.5, 20.0);
+/// A row's quiet detail, like "Fast" or "398 MB", as plain grey text.
+pub fn accessory(ui: &mut Ui, text: &str, color: Color32) {
+    ui.label(RichText::new(text).size(13.0).color(color));
+}
+
+/// A text-only action that shows a soft fill when you point at it, like the
+/// actions in Raycast's lists.
+pub fn text_button(ui: &mut Ui, text: &str) -> Response {
+    let p = pal();
+    let enabled = ui.is_enabled();
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), FontId::new(13.5, semibold_family()), p.accent);
+    let (rect, resp) = ui.allocate_exact_size(galley.size() + Vec2::new(20.0, 10.0), Sense::click());
+    let hover = ui.ctx().animate_bool_with_time(resp.id, enabled && resp.hovered(), 0.12);
+    if hover > 0.0 {
+        ui.painter().rect_filled(rect, 8.0, p.accent.gamma_multiply(0.14 * hover));
+    }
+    let col = if enabled { p.accent } else { p.faint };
+    ui.painter().galley(rect.min + Vec2::new(10.0, 5.0), galley, col);
+    if resp.hovered() && enabled {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
 }
 
 /// A rounded rectangle filled with a diagonal gradient from `a` (top left) to
