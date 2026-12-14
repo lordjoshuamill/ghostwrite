@@ -11,10 +11,11 @@ use std::time::{Duration, Instant};
 
 
 /// Base models continue your text; chat models tend to answer it, which reads as off topic.
-const RECOMMENDED: [(&str, &str); 3] = [
+const RECOMMENDED: [(&str, &str); 4] = [
     ("qwen2.5:0.5b-base", "Best for suggestions on most PCs. Continues your writing. Fast. About 400 MB."),
-    ("qwen2.5:1.5b", "Smarter but slower, and a chat model, so suggestions can drift. About 1 GB."),
-    ("qwen2.5:3b", "Strongest, needs a powerful PC. A chat model. About 2 GB."),
+    ("gemma3:1b", "Google's small open model. Fast, and good with many languages. A chat model. About 800 MB."),
+    ("qwen2.5:1.5b", "Smarter but slower. A chat model, so suggestions can drift. About 1 GB."),
+    ("gemma4:e2b", "Google's model that Cotypist uses. Strong but heavy: needs a fast PC. About 4.6 GB."),
 ];
 
 /// The model the app recommends for autocomplete.
@@ -31,7 +32,8 @@ enum Page {
 }
 
 enum Msg {
-    Status { ollama_up: bool, models: Vec<String> },
+    Status { ollama_up: bool, models: Vec<(String, u64)> },
+    Deleted { model: String, ok: bool },
     UpdateChecked(Result<Option<crate::update::Release>, String>),
     UpdateProgress(f32),
     UpdateDownloaded(Result<std::path::PathBuf, String>),
@@ -148,7 +150,11 @@ struct App {
     rx: Receiver<Msg>,
 
     ollama_up: Option<bool>,
-    models: Vec<String>,
+    /// Downloaded models and their sizes in bytes.
+    models: Vec<(String, u64)>,
+    refreshing: bool,
+    new_model: String,
+    confirm_remove: Option<String>,
     last_status: Instant,
     running: bool,
     autostart: bool,
@@ -175,6 +181,9 @@ struct App {
     web_apps: bool,
     web_apps_changed: bool,
     update: UpdateState,
+    /// When the page last changed, for its fade-in.
+    page_since: Instant,
+    opened_at: Instant,
     /// The check started on its own when the window opened (stays quiet if it fails).
     update_auto: bool,
     update_started: bool,
@@ -214,6 +223,9 @@ impl App {
             rx,
             ollama_up: None,
             models: Vec::new(),
+            refreshing: false,
+            new_model: String::new(),
+            confirm_remove: None,
             last_status: Instant::now() - Duration::from_secs(60),
             running: system::background_running(),
             autostart: system::autostart_enabled(),
@@ -234,6 +246,8 @@ impl App {
             web_apps: system::web_apps_enabled(),
             web_apps_changed: false,
             update: UpdateState::Idle,
+            page_since: Instant::now(),
+            opened_at: Instant::now(),
             update_auto: false,
             update_started: false,
         };
@@ -262,7 +276,11 @@ impl App {
                     let v: serde_json::Value = r.into_json().unwrap_or_default();
                     let models = v["models"]
                         .as_array()
-                        .map(|a| a.iter().filter_map(|m| m["name"].as_str().map(String::from)).collect())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|m| Some((m["name"].as_str()?.to_string(), m["size"].as_u64().unwrap_or(0))))
+                                .collect()
+                        })
                         .unwrap_or_default();
                     (true, models)
                 }
@@ -330,6 +348,27 @@ impl App {
         });
     }
 
+    fn remove_model(&mut self, model: &str, ctx: &egui::Context) {
+        let url = format!("{}/api/delete", self.cfg.ollama_url.trim_end_matches('/'));
+        let model = model.to_string();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let ok = ureq::delete(&url)
+                .timeout(Duration::from_secs(20))
+                .send_json(serde_json::json!({ "model": model, "name": model }))
+                .is_ok();
+            let _ = tx.send(Msg::Deleted { model, ok });
+            ctx.request_repaint();
+        });
+    }
+
+    fn refresh_now(&mut self, ctx: &egui::Context) {
+        self.refreshing = true;
+        self.last_status = Instant::now() - Duration::from_secs(60);
+        self.refresh_status(ctx);
+    }
+
     fn check_for_update(&mut self, ctx: &egui::Context, auto: bool) {
         self.update = UpdateState::Checking;
         self.update_auto = auto;
@@ -381,7 +420,14 @@ impl App {
                         Err(e) => UpdateState::Failed(format!("Couldn't update: {e}.")),
                     };
                 }
+                Msg::Deleted { model, ok } => {
+                    if !ok {
+                        self.pulling = Some((model, 0.0, "Failed: Ollama couldn't remove it".into()));
+                    }
+                    self.last_status = Instant::now() - Duration::from_secs(60);
+                }
                 Msg::Status { ollama_up, models } => {
+                    self.refreshing = false;
                     self.ollama_up = Some(ollama_up);
                     self.models = models;
                 }
@@ -422,7 +468,7 @@ impl App {
     }
 
     fn model_installed(&self, name: &str) -> bool {
-        self.models.iter().any(|m| m == name || m.strip_suffix(":latest") == Some(name))
+        self.models.iter().any(|(m, _)| m == name || m.strip_suffix(":latest") == Some(name))
     }
 
     // ----------------------------------------------------------------- pages
@@ -449,6 +495,7 @@ impl App {
                         if primary(ui, "Update now").clicked() {
                             self.start_update(rel.clone(), ctx);
                             self.page = Page::About;
+                            self.page_since = Instant::now();
                         }
                     },
                 );
@@ -553,8 +600,12 @@ impl App {
         section(ui, "Words completed");
         panel(ui, |ui| {
             ui.columns(2, |cols| {
-                stat(&mut cols[0], &self.stats.today.to_string(), "Today");
-                stat(&mut cols[1], &self.stats.total.to_string(), "All time");
+                // Numbers count up when the window opens.
+                let warm = self.opened_at.elapsed().as_secs_f32() > 0.15;
+                let today = ctx.animate_value_with_time(egui::Id::new("stat-today"), if warm { self.stats.today as f32 } else { 0.0 }, 0.7);
+                let total = ctx.animate_value_with_time(egui::Id::new("stat-total"), if warm { self.stats.total as f32 } else { 0.0 }, 0.9);
+                stat(&mut cols[0], &(today.round() as u64).to_string(), "Today");
+                stat(&mut cols[1], &(total.round() as u64).to_string(), "All time");
             });
         });
 
@@ -893,23 +944,89 @@ impl App {
         let p = pal();
         page_header(ui, "Model", "Suggestions come from a model running in Ollama on this PC. Nothing you type leaves it.");
 
-        section(ui, "In use");
+        section(ui, "Your models");
         group(ui, |ui| {
-            let line = if self.ollama_up == Some(false) {
-                "Ollama isn't answering, so downloaded models can't be listed."
-            } else {
-                "Choose any model you've downloaded."
+            let line = match self.ollama_up {
+                Some(false) => "Ollama isn't answering, so downloaded models can't be listed.",
+                _ if self.models.is_empty() => "No models downloaded yet. Get one below.",
+                _ => "Suggestions come from the model in use.",
             };
-            row(ui, "Model", line, |ui| {
+            row(ui, "Model in use", line, |ui| {
+                if self.refreshing {
+                    ui.add(egui::Spinner::new().size(18.0).color(p.accent));
+                } else if secondary(ui, "⟳ Refresh").on_hover_text("Look for models downloaded since this window opened").clicked() {
+                    self.refresh_now(ctx);
+                }
                 egui::ComboBox::from_id_salt("model")
-                    .width(220.0)
+                    .width(200.0)
                     .selected_text(self.cfg.model.clone())
                     .show_ui(ui, |ui| {
-                        for m in self.models.clone() {
+                        for (m, _) in self.models.clone() {
                             ui.selectable_value(&mut self.cfg.model, m.clone(), m);
                         }
                     });
             });
+            let models = self.models.clone();
+            for (name, size) in models {
+                divider(ui);
+                let kind = if name.contains("base") { "Continues your writing" } else { "Chat model" };
+                let about = format!("{} · {}", human_size(size), kind);
+                let in_use = self.cfg.model == name || self.cfg.model == name.trim_end_matches(":latest");
+                row(ui, &name, &about, |ui| {
+                    if in_use {
+                        badge(ui, "In use", p.accent);
+                    } else if self.confirm_remove.as_deref() == Some(name.as_str()) {
+                        if destructive(ui, "Remove").clicked() {
+                            self.remove_model(&name, ctx);
+                            self.confirm_remove = None;
+                        }
+                        if secondary(ui, "Keep").clicked() {
+                            self.confirm_remove = None;
+                        }
+                    } else {
+                        if secondary(ui, "Remove…").on_hover_text("Delete it from this PC to free space").clicked() {
+                            self.confirm_remove = Some(name.clone());
+                        }
+                        if secondary(ui, "Use").clicked() {
+                            self.cfg.model = name.clone();
+                        }
+                    }
+                });
+            }
+        });
+
+        section(ui, "Get a model");
+        panel(ui, |ui| {
+            ui.label(muted("Type any model from the Ollama library, like gemma3:1b, or a GGUF model from Hugging Face, like hf.co/user/model-GGUF. All free and open source."));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut self.new_model)
+                        .hint_text("gemma3:1b")
+                        .desired_width(300.0)
+                        .margin(egui::Margin::symmetric(8, 6)),
+                );
+                let name = self.new_model.trim().to_string();
+                let ready = !name.is_empty() && self.pulling.is_none() && self.ollama_up == Some(true);
+                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if ui.add_enabled_ui(ready, |ui| primary(ui, "Download")).inner.clicked() || (enter && ready) {
+                    self.start_pull(&name, ctx);
+                    self.new_model.clear();
+                }
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.link("Browse Ollama models").clicked() {
+                    system::open_url("https://ollama.com/search");
+                }
+                ui.label(small_muted("·"));
+                if ui.link("Browse Hugging Face models").clicked() {
+                    system::open_url("https://huggingface.co/models?library=gguf&sort=trending");
+                }
+            });
+            if self.pulling.is_some() {
+                self.pull_progress(ui);
+            }
         });
 
         section(ui, "Recommended");
@@ -934,10 +1051,6 @@ impl App {
                 if k + 1 < RECOMMENDED.len() {
                     divider(ui);
                 }
-            }
-            if self.pulling.is_some() {
-                divider(ui);
-                self.pull_progress(ui);
             }
         });
 
@@ -1006,6 +1119,13 @@ impl App {
                 system::set_autostart(auto);
                 self.autostart = system::autostart_enabled();
             }
+            divider(ui);
+            switch_row(
+                ui,
+                "Fix typos as you type",
+                "When you finish a word with a space, full stop or comma, a clear typo is corrected. Press Backspace straight after to put your word back.",
+                &mut self.cfg.autocorrect,
+            );
         });
 
         section(ui, "Updates");
@@ -1227,6 +1347,13 @@ impl App {
                 });
                 ui.add_space(18.0);
                 ui.spacing_mut().item_spacing.y = 2.0;
+                let pages = [Page::Home, Page::You, Page::Apps, Page::Model, Page::Shortcuts, Page::About];
+                let idx = pages.iter().position(|x| *x == self.page).unwrap_or(0) as f32;
+                // The highlight slides to the chosen page.
+                let top = ui.cursor().top();
+                let y = ctx.animate_value_with_time(egui::Id::new("nav-highlight"), top + idx * 36.0, 0.18);
+                let hl = egui::Rect::from_min_size(egui::pos2(ui.cursor().left(), y), egui::vec2(ui.available_width(), 34.0));
+                ui.painter().rect_filled(hl, 8.0, p.accent);
                 for (pg, icon, label) in [
                     (Page::Home, Icon::Home, "Home"),
                     (Page::You, Icon::Person, "You"),
@@ -1235,8 +1362,9 @@ impl App {
                     (Page::Shortcuts, Icon::Keyboard, "Shortcuts"),
                     (Page::About, Icon::Sliders, "General"),
                 ] {
-                    if nav_item(ui, icon, label, self.page == pg).clicked() {
+                    if nav_item(ui, icon, label, self.page == pg).clicked() && self.page != pg {
                         self.page = pg;
+                        self.page_since = Instant::now();
                     }
                 }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
@@ -1254,7 +1382,14 @@ impl App {
                     // A comfortable reading width, with room for the scroll bar.
                     let w = (ui.available_width() - 16.0).min(720.0);
                     ui.set_max_width(w);
-                    ui.add_space(8.0);
+                    // A new page fades in and settles up into place.
+                    let t = (self.page_since.elapsed().as_secs_f32() / 0.22).min(1.0);
+                    let ease = 1.0 - (1.0 - t).powi(3);
+                    if t < 1.0 {
+                        ctx.request_repaint();
+                    }
+                    ui.set_opacity(0.25 + 0.75 * ease);
+                    ui.add_space(8.0 + 10.0 * (1.0 - ease));
                     match self.page {
                         Page::Home => self.home(ui, ctx),
                         Page::You => self.you(ui),
@@ -1273,5 +1408,15 @@ impl App {
         if !ctx.input(|i| i.pointer.any_down()) && !typing {
             self.save_if_changed();
         }
+    }
+}
+
+/// "398 MB", "4.6 GB".
+fn human_size(bytes: u64) -> String {
+    let mb = bytes as f64 / 1_000_000.0;
+    if mb >= 1000.0 {
+        format!("{:.1} GB", mb / 1000.0)
+    } else {
+        format!("{:.0} MB", mb)
     }
 }

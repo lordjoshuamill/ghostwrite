@@ -14,6 +14,7 @@ mod llm;
 mod settings_ui;
 mod ui_kit;
 mod system;
+mod spell;
 mod text;
 mod uia;
 mod update;
@@ -47,6 +48,16 @@ const TIMER_QUICK: usize = 3;
 const TIMER_FADE: usize = 4;
 /// Hides a suggestion that no longer fits (wparam = generation).
 const WM_APP_HIDE_IF: u32 = WM_APP + 8;
+/// A moment after space or punctuation, check the word just finished.
+const TIMER_SPELL: usize = 5;
+/// The worker found a typo to fix (details in PENDING_FIX).
+const WM_APP_CORRECT: u32 = WM_APP + 9;
+/// Backspace right after a fix: put the original word back.
+const WM_APP_UNDO_FIX: u32 = WM_APP + 10;
+/// Worker jobs: a suggestion, a quick type-through check, or a spelling check.
+const JOB_SUGGEST: u8 = 0;
+const JOB_QUICK: u8 = 1;
+const JOB_SPELL: u8 = 2;
 
 const MENU_TOGGLE: usize = 100;
 const MENU_CONFIG: usize = 101;
@@ -65,7 +76,29 @@ static GENERATION: AtomicU64 = AtomicU64::new(0);
 static STATE: OnceLock<Mutex<Shown>> = OnceLock::new();
 /// Requests for the worker: a generation, and whether it is a quick check that
 /// only follows the shown suggestion as you type (no model call).
-static WORKER: OnceLock<Mutex<Sender<(u64, bool)>>> = OnceLock::new();
+static WORKER: OnceLock<Mutex<Sender<(u64, u8)>>> = OnceLock::new();
+/// Counts real key presses, so a fix is only applied, or undone, when nothing
+/// was typed in between.
+static KEY_SEQ: AtomicU64 = AtomicU64::new(0);
+/// The key count when the current spelling check was asked for.
+static SPELL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// A typo fix: the word as typed, what replaced it, and the space or
+/// punctuation after it.
+#[derive(Clone)]
+struct Fix {
+    original: String,
+    corrected: String,
+    tail: String,
+    seq: u64,
+}
+/// Found by the worker, waiting to be typed by the main thread.
+static PENDING_FIX: Mutex<Option<Fix>> = Mutex::new(None);
+/// The last fix typed, which Backspace can undo until another key is pressed.
+static LAST_FIX: Mutex<Option<Fix>> = Mutex::new(None);
+/// Words you put back with Backspace; not corrected again until Ghostwrite restarts.
+static KEEP_WORDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
 /// Current overlay opacity, for the fade-in.
 static ALPHA: AtomicU64 = AtomicU64::new(255);
 static CFG: OnceLock<RwLock<config::Config>> = OnceLock::new();
@@ -167,7 +200,7 @@ fn main() {
     }
 
     // Worker thread: owns UI Automation and the model client.
-    let (tx, rx) = channel::<(u64, bool)>();
+    let (tx, rx) = channel::<(u64, u8)>();
     WORKER.set(Mutex::new(tx)).ok();
     let wcfg = cfg.clone();
     std::thread::spawn(move || worker(wcfg, rx));
@@ -228,7 +261,7 @@ fn main() {
 
 // ---------------------------------------------------------------- worker ---
 
-fn worker(mut cfg: config::Config, rx: std::sync::mpsc::Receiver<(u64, bool)>) {
+fn worker(mut cfg: config::Config, rx: std::sync::mpsc::Receiver<(u64, u8)>) {
     let reader = match uia::Reader::new() {
         Ok(r) => r,
         Err(e) => {
@@ -236,6 +269,11 @@ fn worker(mut cfg: config::Config, rx: std::sync::mpsc::Receiver<(u64, bool)>) {
             return;
         }
     };
+    let speller = spell::Speller::new();
+    match &speller {
+        Some(sp) => config::log(&format!("autocorrect ready ({})", sp.language)),
+        None => config::log("autocorrect unavailable: Windows has no spelling dictionary here"),
+    }
     let mut llm = llm::Llm::new(cfg.clone());
     llm.warm_up();
     let mut cfg_version = CFG_VERSION.load(Ordering::SeqCst);
@@ -249,12 +287,19 @@ fn worker(mut cfg: config::Config, rx: std::sync::mpsc::Receiver<(u64, bool)>) {
     let mut last_sugg = String::new();
     let mut seen_accept = ACCEPT_SEQ.load(Ordering::SeqCst);
 
-    while let Ok((mut gen, mut quick)) = rx.recv() {
-        // Only the newest request matters.
-        while let Ok((g, q)) = rx.try_recv() {
-            gen = g;
-            quick = q;
+    while let Ok(first) = rx.recv() {
+        let mut jobs = vec![first];
+        while let Ok(j) = rx.try_recv() {
+            jobs.push(j);
         }
+        // A spelling check never gets skipped; of the rest, only the newest matters.
+        if jobs.iter().any(|j| j.1 == JOB_SPELL) && crate::cfg().autocorrect {
+            if let Some(sp) = &speller {
+                check_spelling(&reader, sp, &crate::cfg());
+            }
+        }
+        let Some(&(gen, mode)) = jobs.iter().rev().find(|j| j.1 != JOB_SPELL) else { continue };
+        let quick = mode == JOB_QUICK;
         if gen != GENERATION.load(Ordering::SeqCst) || !ENABLED.load(Ordering::SeqCst) {
             continue;
         }
@@ -391,15 +436,69 @@ fn worker(mut cfg: config::Config, rx: std::sync::mpsc::Receiver<(u64, bool)>) {
     }
 }
 
-fn request_suggestion() {
-    send_request(false);
+/// Looks at the word just finished and, if Windows' spell checker finds a
+/// close, safe correction, hands it to the main thread to type.
+fn check_spelling(reader: &uia::Reader, sp: &spell::Speller, cfg: &config::Config) {
+    let seq = SPELL_SEQ.load(Ordering::SeqCst);
+    let Ok(info) = reader.read(80) else { return };
+    if cfg.excluded_apps.iter().any(|a| a.eq_ignore_ascii_case(&info.process)) {
+        return;
+    }
+    let Some((word, tail)) = text::finished_word(&info.before) else { return };
+    if KEEP_WORDS.lock().unwrap().contains(&word.to_lowercase()) || sp.is_correct(&word) {
+        return;
+    }
+    let Some(corrected) = text::pick_correction(&word, &sp.suggest(&word)) else { return };
+    *PENDING_FIX.lock().unwrap() = Some(Fix { original: word, corrected, tail, seq });
+    post(WM_APP_CORRECT, 0);
 }
 
-fn send_request(quick: bool) {
-    let gen = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+fn request_suggestion() {
+    send_request(JOB_SUGGEST);
+}
+
+fn send_request(mode: u8) {
+    let gen = if mode == JOB_SPELL {
+        GENERATION.load(Ordering::SeqCst)
+    } else {
+        GENERATION.fetch_add(1, Ordering::SeqCst) + 1
+    };
     if let Some(tx) = WORKER.get() {
-        let _ = tx.lock().unwrap().send((gen, quick));
+        let _ = tx.lock().unwrap().send((gen, mode));
     }
+}
+
+/// Presses Backspace `n` times in the focused app.
+fn send_backspaces(n: usize) {
+    let mut inputs: Vec<INPUT> = Vec::new();
+    for _ in 0..n {
+        for up in [false, true] {
+            inputs.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_BACK,
+                        wScan: 0,
+                        dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) },
+                        time: 0,
+                        dwExtraInfo: INJECT_TAG,
+                    },
+                },
+            });
+        }
+    }
+    unsafe {
+        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+/// Replaces `old` (just before the caret) with `new`, and tells the worker to
+/// expect the new text before it suggests again.
+fn retype(old: &str, new: &str) {
+    *ACCEPTED.lock().unwrap() = new.to_string();
+    ACCEPT_SEQ.fetch_add(1, Ordering::SeqCst);
+    send_backspaces(old.chars().count());
+    send_text(new);
 }
 
 // ----------------------------------------------------------------- hooks ---
@@ -456,8 +555,23 @@ unsafe extern "system" fn kb_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
                         return LRESULT(1);
                     }
                 }
-                let typing = is_typing_key(vk) && (!(ctrl || alt || win) || altgr);
-                post(WM_APP_ACTIVITY, typing as usize);
+                let plain = !(ctrl || alt || win);
+                // Backspace straight after a typo fix puts the original word back.
+                if vk == VK_BACK.0 as u32 && plain {
+                    let undo = LAST_FIX
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|f| f.seq == KEY_SEQ.load(Ordering::SeqCst));
+                    if undo {
+                        post(WM_APP_UNDO_FIX, 0);
+                        return LRESULT(1);
+                    }
+                }
+                let typing = is_typing_key(vk) && (plain || altgr);
+                // Space, full stop or comma finish a word: check its spelling.
+                let ends_word = plain && !shift && (vk == VK_SPACE.0 as u32 || vk == VK_OEM_PERIOD.0 as u32 || vk == VK_OEM_COMMA.0 as u32);
+                post(WM_APP_ACTIVITY, if ends_word { 2 } else { typing as usize });
             }
         }
     }
@@ -538,6 +652,11 @@ fn accept(all: bool) {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_APP_ACTIVITY => {
+            KEY_SEQ.fetch_add(1, Ordering::SeqCst);
+            if wparam.0 == 2 && cfg().autocorrect {
+                SetTimer(hwnd, TIMER_SPELL, 30, None);
+            }
+            let wparam = WPARAM(if wparam.0 == 2 { 1 } else { wparam.0 });
             GENERATION.fetch_add(1, Ordering::SeqCst); // cancel anything in flight
             if wparam.0 == 1 && VISIBLE.load(Ordering::SeqCst) {
                 // Keep the grey text up while you type through it. The key
@@ -556,7 +675,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_TIMER if wparam.0 == TIMER_QUICK => {
             let _ = KillTimer(hwnd, TIMER_QUICK);
-            send_request(true);
+            send_request(JOB_QUICK);
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_FADE => {
@@ -565,6 +684,33 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), a as u8, LWA_ALPHA);
             if a >= 255 {
                 let _ = KillTimer(hwnd, TIMER_FADE);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_SPELL => {
+            let _ = KillTimer(hwnd, TIMER_SPELL);
+            SPELL_SEQ.store(KEY_SEQ.load(Ordering::SeqCst), Ordering::SeqCst);
+            send_request(JOB_SPELL);
+            LRESULT(0)
+        }
+        WM_APP_CORRECT => {
+            let fix = PENDING_FIX.lock().unwrap().take();
+            // Only if nothing was typed since the check; otherwise the
+            // Backspaces would land in the next word.
+            if let Some(fix) = fix.filter(|f| f.seq == KEY_SEQ.load(Ordering::SeqCst)) {
+                hide();
+                retype(&format!("{}{}", fix.original, fix.tail), &format!("{}{}", fix.corrected, fix.tail));
+                config::log("autocorrect: fixed a typo");
+                *LAST_FIX.lock().unwrap() = Some(fix);
+            }
+            LRESULT(0)
+        }
+        WM_APP_UNDO_FIX => {
+            if let Some(fix) = LAST_FIX.lock().unwrap().take() {
+                hide();
+                retype(&format!("{}{}", fix.corrected, fix.tail), &format!("{}{}", fix.original, fix.tail));
+                KEEP_WORDS.lock().unwrap().push(fix.original.to_lowercase());
+                config::log("autocorrect: put a word back");
             }
             LRESULT(0)
         }

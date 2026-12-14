@@ -527,8 +527,9 @@ pub fn nav_item(ui: &mut Ui, icon: Icon, label: &str, selected: bool) -> Respons
     let p = pal();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
     let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() && !selected, 0.1);
+    // The selected page's highlight is drawn by the sidebar, so it can slide.
     let fill = if selected {
-        p.accent
+        Color32::TRANSPARENT
     } else {
         lerp_color(Color32::TRANSPARENT, if dark() { Color32::from_white_alpha(14) } else { Color32::from_black_alpha(10) }, hover)
     };
