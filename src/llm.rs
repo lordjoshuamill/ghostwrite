@@ -3,10 +3,20 @@
 
 use crate::config::Config;
 use serde_json::json;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 /// How long Ollama keeps the model in memory after the last suggestion.
 const KEEP_ALIVE: &str = "24h";
+
+/// The model's working memory, in tokens. A suggestion prompt is a few
+/// hundred tokens, so a small window loads faster and uses less memory.
+const NUM_CTX: u32 = 2048;
+
+/// Requests in a row that got no answer in time.
+static TIMEOUTS: AtomicU32 = AtomicU32::new(0);
+/// True while the model is being reloaded after Ollama stopped answering.
+static RECOVERING: AtomicBool = AtomicBool::new(false);
 
 pub struct Llm {
     agent: ureq::Agent,
@@ -28,7 +38,7 @@ impl Llm {
     /// loaded for hours. Used when Ghostwrite quits.
     pub fn unload(&self) {
         let url = format!("{}/api/generate", self.cfg.ollama_url.trim_end_matches('/'));
-        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(2)).build();
+        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build();
         let _ = agent.post(&url).send_json(json!({ "model": self.cfg.model, "keep_alive": 0 }));
     }
 
@@ -37,8 +47,10 @@ impl Llm {
         let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(300)).build();
         let started = std::time::Instant::now();
         for attempt in 0..60 {
-            // An empty prompt just loads the model (Ollama's documented way).
-            let body = json!({ "model": self.cfg.model, "keep_alive": KEEP_ALIVE });
+            // An empty prompt just loads the model (Ollama's documented way),
+            // with the same window size the suggestions use, so the first one
+            // doesn't load it again.
+            let body = json!({ "model": self.cfg.model, "keep_alive": KEEP_ALIVE, "options": { "num_ctx": NUM_CTX } });
             match agent.post(&url).send_json(body) {
                 Ok(_) => {
                     crate::config::log(&format!(
@@ -85,6 +97,9 @@ impl Llm {
     /// stream early tells Ollama to stop, which keeps slow PCs responsive.
     fn generate(&self, prompt: &str) -> Option<String> {
         use std::io::BufRead;
+        if RECOVERING.load(Ordering::SeqCst) {
+            return None;
+        }
         let url = format!("{}/api/generate", self.cfg.ollama_url.trim_end_matches('/'));
         let started = std::time::Instant::now();
         let body = json!({
@@ -95,6 +110,7 @@ impl Llm {
             "keep_alive": KEEP_ALIVE,
             "options": {
                 "num_predict": self.cfg.max_tokens,
+                "num_ctx": NUM_CTX,
                 "temperature": self.cfg.temperature,
                 "top_p": 0.9,
                 "top_k": 20,
@@ -145,6 +161,7 @@ impl Llm {
                 break;
             }
         }
+        TIMEOUTS.store(0, Ordering::SeqCst);
         crate::config::log(&format!(
             "model answered: first word after {} ms, done after {} ms",
             first_token_ms.unwrap_or(0),
@@ -159,6 +176,22 @@ impl Llm {
                 "Ollama took longer than {} s to answer. If this keeps happening, choose the smaller qwen2.5:0.5b in Ghostwrite > Model.",
                 self.cfg.request_timeout_ms / 1000
             ));
+            // Ollama can get stuck behind a slow or abandoned request and then
+            // never answer again until the model is loaded afresh. After two
+            // timeouts in a row, unload and reload the model, and send nothing
+            // more until it's back.
+            if TIMEOUTS.fetch_add(1, Ordering::SeqCst) + 1 >= 2 && !RECOVERING.swap(true, Ordering::SeqCst) {
+                let cfg = self.cfg.clone();
+                std::thread::spawn(move || {
+                    crate::config::log("Ollama stopped answering, so the model is being reloaded");
+                    let llm = Llm::new(cfg);
+                    llm.unload();
+                    std::thread::sleep(Duration::from_millis(500));
+                    llm.warm_up();
+                    TIMEOUTS.store(0, Ordering::SeqCst);
+                    RECOVERING.store(false, Ordering::SeqCst);
+                });
+            }
         } else {
             crate::config::log(&format!("ollama request failed: {err}"));
         }

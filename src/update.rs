@@ -8,7 +8,6 @@
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::time::Duration;
 
 /// Where releases are published.
 pub const RELEASE_REPO: &str = "lordjoshuamill/ghostwrite";
@@ -27,32 +26,39 @@ pub fn current_build() -> u32 {
     env!("GHOSTWRITE_BUILD").parse().unwrap_or(0)
 }
 
-fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(30))
-        .user_agent("Ghostwrite-updater")
-        .build()
+fn agent() -> Result<ureq::Agent, String> {
+    crate::net::agent()
 }
 
-/// The newest release, or None when this copy is already up to date.
-pub fn check() -> Result<Option<Release>, String> {
+fn describe(e: ureq::Error) -> String {
+    match e {
+        ureq::Error::Status(404, _) => "the update server can't see any releases yet".to_string(),
+        ureq::Error::Status(403, _) | ureq::Error::Status(429, _) => {
+            "GitHub asked to wait a little before checking again. Try again in a few minutes".to_string()
+        }
+        ureq::Error::Status(code, _) => format!("the update server answered {code}"),
+        ureq::Error::Transport(t) => match t.message() {
+            Some(m) => format!("couldn't reach the update server ({}: {m})", t.kind()),
+            None => format!("couldn't reach the update server ({})", t.kind()),
+        },
+    }
+}
+
+/// The newest published release, whatever this copy's build is.
+pub fn latest() -> Result<Release, String> {
     let url = format!("https://api.github.com/repos/{RELEASE_REPO}/releases/latest");
-    let resp = agent()
-        .get(&url)
-        .set("Accept", "application/vnd.github+json")
-        .call()
-        .map_err(|e| match e {
-            ureq::Error::Status(404, _) => "the update server can't see any releases yet".to_string(),
-            ureq::Error::Status(code, _) => format!("the update server answered {code}"),
-            ureq::Error::Transport(t) => format!("couldn't reach the update server ({})", t.kind()),
-        })?;
+    let mut req = agent()?.get(&url).set("Accept", "application/vnd.github+json");
+    // Only GitHub's build machine sets this, so its shared address doesn't run
+    // into GitHub's limit for anonymous checks.
+    if let Ok(token) = std::env::var("GHOSTWRITE_GITHUB_TOKEN") {
+        if !token.is_empty() {
+            req = req.set("Authorization", &format!("Bearer {token}"));
+        }
+    }
+    let resp = req.call().map_err(describe)?;
     let v: serde_json::Value = resp.into_json().map_err(|e| format!("unexpected answer: {e}"))?;
     let tag = v["tag_name"].as_str().unwrap_or("");
     let build: u32 = tag.trim_start_matches("build-").parse().map_err(|_| format!("unexpected release name {tag}"))?;
-    if build <= current_build() {
-        return Ok(None);
-    }
     let asset = v["assets"]
         .as_array()
         .and_then(|a| a.iter().find(|x| x["name"].as_str() == Some("Ghostwrite.exe")))
@@ -61,12 +67,28 @@ pub fn check() -> Result<Option<Release>, String> {
     if !exe_url.starts_with("https://github.com/") {
         return Err("the download address doesn't look right".into());
     }
-    Ok(Some(Release {
+    Ok(Release {
         build,
         exe_url,
         size: asset["size"].as_u64().unwrap_or(0),
         digest: asset["digest"].as_str().map(String::from),
-    }))
+    })
+}
+
+/// The newest release, or None when this copy is already up to date.
+pub fn check() -> Result<Option<Release>, String> {
+    let rel = latest()?;
+    Ok(if rel.build > current_build() { Some(rel) } else { None })
+}
+
+/// Checks the whole update path without installing anything: finds the newest
+/// release, downloads its exe and checks it against the published digest.
+/// Run as `ghostwrite.exe --update-selftest`; GitHub's build machine runs it.
+pub fn selftest() -> Result<String, String> {
+    let rel = latest()?;
+    let path = download(&rel, |_| {})?;
+    let _ = std::fs::remove_file(&path);
+    Ok(format!("downloaded and checked build {} ({} bytes, digest {})", rel.build, rel.size, if rel.digest.is_some() { "matched" } else { "not published" }))
 }
 
 /// Downloads the new exe to a temporary folder, reporting progress from 0 to 1.
@@ -74,7 +96,7 @@ pub fn download(rel: &Release, mut progress: impl FnMut(f32)) -> Result<PathBuf,
     let dir = std::env::temp_dir().join("Ghostwrite-update");
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join(format!("Ghostwrite-build-{}.exe", rel.build));
-    let resp = agent().get(&rel.exe_url).call().map_err(|e| format!("download failed: {e}"))?;
+    let resp = agent()?.get(&rel.exe_url).call().map_err(|e| format!("download failed: {}", describe(e)))?;
     let total = resp
         .header("Content-Length")
         .and_then(|h| h.parse::<u64>().ok())
