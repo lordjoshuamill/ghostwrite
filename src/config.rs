@@ -4,9 +4,11 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// Master switch, also set from the tray menu and the app window.
+    pub enabled: bool,
     /// Base URL of the local Ollama server.
     pub ollama_url: String,
     /// Any Ollama model tag. Small models keep latency low.
@@ -33,6 +35,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
+            enabled: true,
             ollama_url: "http://127.0.0.1:11434".into(),
             model: "qwen2.5:1.5b".into(),
             debounce_ms: 180,
@@ -41,7 +44,7 @@ impl Default for Config {
             max_words: 8,
             max_tokens: 20,
             temperature: 0.2,
-            request_timeout_ms: 4000,
+            request_timeout_ms: 12000,
             excluded_apps: vec![
                 "keepass.exe".into(),
                 "keepassxc.exe".into(),
@@ -65,13 +68,76 @@ pub fn config_path() -> PathBuf {
     base.join("Ghostwrite").join("config.json")
 }
 
+pub fn exists() -> bool {
+    config_path().exists()
+}
+
+pub fn save(cfg: &Config) {
+    let path = config_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&path, serde_json::to_string_pretty(cfg).unwrap());
+}
+
+/// Words accepted, for the app window.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Stats {
+    /// Days since 1970 (UTC) that `today` counts.
+    pub day: u64,
+    pub today: u64,
+    pub total: u64,
+}
+
+fn stats_path() -> PathBuf {
+    config_path().with_file_name("stats.json")
+}
+
+fn today() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() / 86_400)
+        .unwrap_or(0)
+}
+
+pub fn load_stats() -> Stats {
+    let mut s: Stats = std::fs::read_to_string(stats_path())
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    if s.day != today() {
+        s.day = today();
+        s.today = 0;
+    }
+    s
+}
+
+pub fn add_words(n: u64) {
+    let mut s = load_stats();
+    s.today += n;
+    s.total += n;
+    let _ = std::fs::write(stats_path(), serde_json::to_string(&s).unwrap());
+}
+
+/// Settings saved by older versions may carry values that turned out too tight.
+fn migrate(mut c: Config) -> Config {
+    if c.request_timeout_ms <= 4000 {
+        c.request_timeout_ms = 12000;
+    }
+    c
+}
+
 pub fn load() -> Config {
     let path = config_path();
     match std::fs::read_to_string(&path) {
-        Ok(s) => serde_json::from_str(&s).unwrap_or_else(|e| {
-            log(&format!("config.json could not be parsed ({e}); using defaults"));
-            Config::default()
-        }),
+        // Windows tools often save UTF-8 with a byte-order mark; ignore it.
+        Ok(s) => serde_json::from_str(s.trim_start_matches('\u{feff}'))
+            .map(migrate)
+            .unwrap_or_else(|e| {
+                log(&format!("config.json could not be parsed ({e}); using defaults"));
+                Config::default()
+            }),
         Err(_) => {
             let cfg = Config::default();
             if let Some(dir) = path.parent() {
@@ -83,10 +149,25 @@ pub fn load() -> Config {
     }
 }
 
-/// Appends a line to %APPDATA%\Ghostwrite\ghostwrite.log (never logs typed text).
+pub fn log_path() -> PathBuf {
+    config_path().with_file_name("ghostwrite.log")
+}
+
+/// Appends a timestamped line to %APPDATA%\Ghostwrite\ghostwrite.log.
+/// Only says what happened and why; never logs typed text.
 pub fn log(msg: &str) {
     use std::io::Write;
-    let path = config_path().with_file_name("ghostwrite.log");
+    let path = log_path();
+    // Keep the file small: start over past 1 MB.
+    if std::fs::metadata(&path).map(|m| m.len() > 1_000_000).unwrap_or(false) {
+        let _ = std::fs::remove_file(&path);
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (h, m, s) = ((secs / 3600) % 24, (secs / 60) % 60, secs % 60);
+    let msg = format!("{h:02}:{m:02}:{s:02} UTC  {msg}");
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "{msg}");
     }

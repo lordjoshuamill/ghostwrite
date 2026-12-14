@@ -6,6 +6,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: windows-latest
@@ -25,23 +28,57 @@ jobs:
         shell: pwsh
         run: |
           $exe = "target/x86_64-pc-windows-msvc/release/ghostwrite.exe"
-          $p = Start-Process $exe -PassThru
+          $p = Start-Process $exe -ArgumentList "--background" -PassThru
           Start-Sleep -Seconds 8
           $cfg = Join-Path $env:APPDATA "Ghostwrite\config.json"
           if ($p.HasExited) { throw "ghostwrite.exe exited early with code $($p.ExitCode)" }
           if (-not (Test-Path $cfg)) { throw "config.json was not created" }
           Get-Content (Join-Path $env:APPDATA "Ghostwrite\ghostwrite.log") -ErrorAction SilentlyContinue
-          Stop-Process -Id $p.Id -Force
+          # The first run also opens the app window; close every copy.
+          Get-Process ghostwrite -ErrorAction SilentlyContinue | Stop-Process -Force
           Write-Host "Smoke test passed"
 
+      - name: Smoke test the app window
+        id: window
+        shell: pwsh
+        run: |
+          $exe = "target/x86_64-pc-windows-msvc/release/ghostwrite.exe"
+          Remove-Item (Join-Path $env:APPDATA "Ghostwrite\ghostwrite.log") -ErrorAction SilentlyContinue
+          $p = Start-Process $exe -ArgumentList "--settings" -PassThru
+          Start-Sleep -Seconds 8
+          Get-Content (Join-Path $env:APPDATA "Ghostwrite\ghostwrite.log") -ErrorAction SilentlyContinue | Select-Object -Last 5
+          # A failed start writes "could not start" to the log (and its message box
+          # would also be titled Ghostwrite), so check the log, not just the title.
+          if (Select-String -Path (Join-Path $env:APPDATA "Ghostwrite\ghostwrite.log") -Pattern "app window could not start" -Quiet) { throw "the app window could not start" }
+          $win = Get-Process ghostwrite -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -eq "Ghostwrite" }
+          if (-not $win) { throw "the app window did not open" }
+          Write-Host "Window open in process $($win.Id)"
+          Get-Process ghostwrite -ErrorAction SilentlyContinue | Stop-Process -Force
+          Write-Host "App window smoke test passed"
+
+      # Package even when only the window test failed, so the build can still be tried on a real PC.
       - name: Package
+        if: ${{ !cancelled() && steps.window.outcome != 'skipped' }}
         shell: pwsh
         run: |
           New-Item -ItemType Directory dist | Out-Null
-          Copy-Item target/x86_64-pc-windows-msvc/release/ghostwrite.exe dist/
-          Copy-Item setup.cmd, setup.ps1, README.md dist/
+          New-Item -ItemType Directory dist/Ghostwrite | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/ghostwrite.exe dist/Ghostwrite/Ghostwrite.exe
+          Copy-Item "assets/Read me.txt" dist/Ghostwrite/
+          Compress-Archive -Path dist/Ghostwrite -DestinationPath dist/Ghostwrite.zip
 
       - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.window.outcome != 'skipped' }}
         with:
           name: ghostwrite-windows
-          path: dist/
+          path: dist/Ghostwrite/
+
+      # Every build of main becomes a release, so the app's "Get the latest version" finds it.
+      - name: Publish release
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && !cancelled() && steps.window.outcome != 'skipped' }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "build-${{ github.run_number }}"
+          gh release create $tag dist/Ghostwrite.zip --title "Ghostwrite build ${{ github.run_number }}" --notes "Download Ghostwrite.zip, open it and double-click Ghostwrite.exe to install or update. Commit ${{ github.sha }}." --latest

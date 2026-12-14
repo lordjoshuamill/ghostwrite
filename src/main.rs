@@ -7,13 +7,16 @@
 #![windows_subsystem = "windows"]
 
 mod config;
+mod install;
 mod llm;
+mod settings_ui;
+mod system;
 mod text;
 mod uia;
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -38,6 +41,8 @@ const TIMER_WATCH: usize = 2;
 const MENU_TOGGLE: usize = 100;
 const MENU_CONFIG: usize = 101;
 const MENU_QUIT: usize = 102;
+const MENU_LOG: usize = 103;
+const MENU_OPEN: usize = 104;
 
 /// Tag on our own injected keystrokes so the hook can tell them apart.
 const INJECT_TAG: usize = 0x4757_5254; // "GWRT"
@@ -49,7 +54,12 @@ static ENABLED: AtomicBool = AtomicBool::new(true);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 static STATE: OnceLock<Mutex<Shown>> = OnceLock::new();
 static WORKER: OnceLock<Mutex<Sender<u64>>> = OnceLock::new();
-static CFG: OnceLock<config::Config> = OnceLock::new();
+static CFG: OnceLock<RwLock<config::Config>> = OnceLock::new();
+static CFG_VERSION: AtomicU64 = AtomicU64::new(0);
+
+fn cfg() -> config::Config {
+    CFG.get().map(|c| c.read().unwrap().clone()).unwrap_or_default()
+}
 
 #[derive(Default)]
 struct Shown {
@@ -74,9 +84,41 @@ fn post(msg: u32, wparam: usize) {
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let has = |a: &str| args.iter().any(|x| x == a);
+
+    if has("--uninstall") {
+        install::uninstall_flow();
+        return;
+    }
+    if has("--settings") {
+        let _ = settings_ui::run(settings_ui::Mode::Settings);
+        return;
+    }
+    if has("--install-window") {
+        let _ = settings_ui::run(settings_ui::Mode::Installer);
+        return;
+    }
+    // A downloaded copy that isn't installed yet opens the install window.
+    if !has("--background") && !install::running_from_install() {
+        let _ = settings_ui::run(settings_ui::Mode::Installer);
+        return;
+    }
+    // Opened by the user (shortcut or Start menu): show the window too.
+    let opened_by_user = !has("--background");
+    // One background copy at a time.
+    if system::background_running() {
+        system::open_settings();
+        return;
+    }
+    let first_run = !config::exists();
     let cfg = config::load();
-    CFG.set(cfg.clone()).ok();
+    ENABLED.store(cfg.enabled, Ordering::SeqCst);
+    CFG.set(RwLock::new(cfg.clone())).ok();
     config::log("ghostwrite starting");
+    if first_run || opened_by_user {
+        system::open_settings();
+    }
 
     // Worker thread: owns UI Automation and the model client.
     let (tx, rx) = channel::<u64>();
@@ -88,7 +130,7 @@ fn main() {
         // Work in real pixels so UI Automation and window positions agree on high-DPI screens.
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
-        let class = w!("GhostwriteOverlay");
+        let class = system::OVERLAY_CLASS;
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wndproc),
             hInstance: hinst,
@@ -100,7 +142,7 @@ fn main() {
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
             class,
-            w!("Ghostwrite"),
+            w!("Ghostwrite overlay"),
             WS_POPUP,
             0,
             0,
@@ -116,10 +158,13 @@ fn main() {
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
 
         add_tray(hwnd);
+        config::log("tray icon added, keyboard and mouse hooks starting");
 
         let kb = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_hook), hinst, 0).expect("keyboard hook");
         let ms = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), hinst, 0).expect("mouse hook");
         SetTimer(hwnd, TIMER_WATCH, 150, None);
+        config::log("running");
+        notify(hwnd, "Ghostwrite is running", "Type in any app and pause. Tab takes the next word.");
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -134,7 +179,7 @@ fn main() {
 
 // ---------------------------------------------------------------- worker ---
 
-fn worker(cfg: config::Config, rx: std::sync::mpsc::Receiver<u64>) {
+fn worker(mut cfg: config::Config, rx: std::sync::mpsc::Receiver<u64>) {
     let reader = match uia::Reader::new() {
         Ok(r) => r,
         Err(e) => {
@@ -142,8 +187,9 @@ fn worker(cfg: config::Config, rx: std::sync::mpsc::Receiver<u64>) {
             return;
         }
     };
-    let llm = llm::Llm::new(cfg.clone());
+    let mut llm = llm::Llm::new(cfg.clone());
     llm.warm_up();
+    let mut cfg_version = CFG_VERSION.load(Ordering::SeqCst);
 
     // Last prediction, so typing along with a suggestion doesn't call the model again.
     let mut last_ctx = String::new();
@@ -157,14 +203,37 @@ fn worker(cfg: config::Config, rx: std::sync::mpsc::Receiver<u64>) {
         if gen != GENERATION.load(Ordering::SeqCst) || !ENABLED.load(Ordering::SeqCst) {
             continue;
         }
+        // Settings changed in the app window: pick them up.
+        let v = CFG_VERSION.load(Ordering::SeqCst);
+        if v != cfg_version {
+            cfg_version = v;
+            let new_cfg = crate::cfg();
+            let model_changed = new_cfg.model != cfg.model || new_cfg.ollama_url != cfg.ollama_url;
+            if model_changed {
+                last_ctx.clear();
+                last_sugg.clear();
+            }
+            cfg = new_cfg;
+            llm = llm::Llm::new(cfg.clone());
+            if model_changed {
+                llm.warm_up();
+            }
+        }
+        let started = std::time::Instant::now();
         let info = match reader.read(cfg.context_chars) {
             Ok(i) => i,
-            Err(_) => continue,
+            Err(why) => {
+                config::log(&format!("no suggestion: {why}"));
+                continue;
+            }
         };
         if cfg.excluded_apps.iter().any(|a| a.eq_ignore_ascii_case(&info.process)) {
+            config::log(&format!("no suggestion: {} is on the excluded list", info.process));
             continue;
         }
-        if info.before.trim().chars().count() < cfg.min_context_chars {
+        let chars = info.before.trim().chars().count();
+        if chars < cfg.min_context_chars {
+            config::log(&format!("no suggestion: only {chars} characters in the field so far ({})", info.process));
             continue;
         }
 
@@ -172,7 +241,10 @@ fn worker(cfg: config::Config, rx: std::sync::mpsc::Receiver<u64>) {
         let sugg = match reused {
             Some(s) => s,
             None => {
-                let Some(s) = llm.complete(&info.before) else { continue };
+                let Some(s) = llm.complete(&info.before) else {
+                    config::log(&format!("no suggestion: the model returned nothing ({})", info.process));
+                    continue;
+                };
                 last_ctx = info.before.clone();
                 last_sugg = s.clone();
                 s
@@ -188,6 +260,15 @@ fn worker(cfg: config::Config, rx: std::sync::mpsc::Receiver<u64>) {
             st.caret_at_show = uia::system_caret();
             st.fg_at_show = unsafe { GetForegroundWindow().0 as isize };
         }
+        let place = match info.anchor {
+            uia::Anchor::Caret(_) => "at the caret",
+            uia::Anchor::Below(_) => "under the field (caret not found)",
+        };
+        config::log(&format!(
+            "suggestion ready in {} ms, shown {place} ({})",
+            started.elapsed().as_millis(),
+            info.process
+        ));
         post(WM_APP_SHOW, gen as usize);
     }
 }
@@ -318,6 +399,7 @@ fn accept(all: bool) {
     }
     let (insert, rest) = if all { (text.clone(), String::new()) } else { text::next_word(&text) };
     send_text(&insert);
+    config::add_words(insert.split_whitespace().count() as u64);
     if !rest.trim().is_empty() {
         // The worker sees the new text, matches it to the old suggestion and
         // shows the rest at the new caret without calling the model.
@@ -335,7 +417,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             hide();
             GENERATION.fetch_add(1, Ordering::SeqCst); // cancel anything in flight
             if wparam.0 == 1 {
-                let ms = CFG.get().map(|c| c.debounce_ms).unwrap_or(180);
+                let ms = cfg().debounce_ms;
                 SetTimer(hwnd, TIMER_DEBOUNCE, ms, None);
             } else {
                 let _ = KillTimer(hwnd, TIMER_DEBOUNCE);
@@ -390,9 +472,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_APP_TRAY => {
             let ev = (lparam.0 & 0xFFFF) as u32;
-            if ev == WM_RBUTTONUP || ev == WM_LBUTTONUP {
+            if ev == WM_LBUTTONUP {
+                system::open_settings();
+            } else if ev == WM_RBUTTONUP {
                 tray_menu(hwnd);
             }
+            LRESULT(0)
+        }
+        install::WM_APP_QUIT => {
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        system::WM_APP_RELOAD => {
+            let new_cfg = config::load();
+            ENABLED.store(new_cfg.enabled, Ordering::SeqCst);
+            if !new_cfg.enabled {
+                hide();
+            }
+            if let Some(c) = CFG.get() {
+                *c.write().unwrap() = new_cfg;
+            }
+            CFG_VERSION.fetch_add(1, Ordering::SeqCst);
+            config::log("settings reloaded");
             LRESULT(0)
         }
         WM_PAINT => {
@@ -415,7 +516,7 @@ struct Look {
 }
 
 unsafe fn look(anchor: &uia::Anchor) -> Look {
-    let cfg = CFG.get().unwrap();
+    let cfg = cfg();
     let (line_h, sample, mirror) = match anchor {
         uia::Anchor::Caret(r) => ((r.bottom - r.top).max(12), POINT { x: r.right + 3, y: (r.top + r.bottom) / 2 }, false),
         uia::Anchor::Below(_) => (20, POINT { x: 0, y: 0 }, true),
@@ -531,7 +632,10 @@ unsafe fn tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
         uID: 1,
         uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
         uCallbackMessage: WM_APP_TRAY,
-        hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+        // Icon 1 is the Ghostwrite icon built into the exe (assets/ghostwrite.rc).
+        hIcon: LoadIconW(GetModuleHandleW(None).map(HINSTANCE::from).unwrap_or_default(), PCWSTR(1 as *const u16))
+            .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+            .unwrap_or_default(),
         ..Default::default()
     };
     let tip: Vec<u16> = "Ghostwrite: AI autocomplete".encode_utf16().collect();
@@ -544,6 +648,18 @@ unsafe fn add_tray(hwnd: HWND) {
     let _ = Shell_NotifyIconW(NIM_ADD, &nid);
 }
 
+/// Shows a Windows notification from the tray icon.
+unsafe fn notify(hwnd: HWND, title: &str, body: &str) {
+    let mut nid = tray_data(hwnd);
+    nid.uFlags = NIF_INFO;
+    let t: Vec<u16> = title.encode_utf16().take(63).collect();
+    let b: Vec<u16> = body.encode_utf16().take(255).collect();
+    nid.szInfoTitle[..t.len()].copy_from_slice(&t);
+    nid.szInfo[..b.len()].copy_from_slice(&b);
+    nid.dwInfoFlags = NIIF_INFO;
+    let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
 unsafe fn remove_tray(hwnd: HWND) {
     let nid = tray_data(hwnd);
     let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
@@ -553,8 +669,11 @@ unsafe fn tray_menu(hwnd: HWND) {
     let Ok(menu) = CreatePopupMenu() else { return };
     let on = ENABLED.load(Ordering::SeqCst);
     let flags = if on { MF_STRING | MF_CHECKED } else { MF_STRING };
+    let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN, w!("Open Ghostwrite"));
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, flags, MENU_TOGGLE, w!("Suggestions on"));
     let _ = AppendMenuW(menu, MF_STRING, MENU_CONFIG, w!("Open settings file"));
+    let _ = AppendMenuW(menu, MF_STRING, MENU_LOG, w!("Open log file"));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit"));
     let mut pt = POINT::default();
@@ -563,16 +682,18 @@ unsafe fn tray_menu(hwnd: HWND) {
     let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, None);
     let _ = DestroyMenu(menu);
     match cmd.0 as usize {
+        MENU_OPEN => system::open_settings(),
         MENU_TOGGLE => {
             ENABLED.store(!on, Ordering::SeqCst);
             hide();
+            if let Some(c) = CFG.get() {
+                let mut c = c.write().unwrap();
+                c.enabled = !on;
+                config::save(&c);
+            }
         }
-        MENU_CONFIG => {
-            let path = config::config_path();
-            let mut p: Vec<u16> = path.to_string_lossy().encode_utf16().collect();
-            p.push(0);
-            ShellExecuteW(None, w!("open"), w!("notepad.exe"), PCWSTR(p.as_ptr()), None, SW_SHOWNORMAL);
-        }
+        MENU_CONFIG => system::open_in_notepad(&config::config_path()),
+        MENU_LOG => system::open_in_notepad(&config::log_path()),
         MENU_QUIT => {
             let _ = DestroyWindow(hwnd);
         }

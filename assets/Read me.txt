@@ -1,0 +1,7 @@
+Ghostwrite (working name)
+
+To install or update: double-click Ghostwrite.exe and click Install (or Update).
+If Windows warns that the app is unsigned, choose "More info", then "Run anyway".
+
+After installing, open Ghostwrite from the desktop icon or the Start menu.
+To uninstall: Windows Settings > Apps > Ghostwrite.
