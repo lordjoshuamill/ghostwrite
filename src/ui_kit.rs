@@ -13,26 +13,36 @@ use std::sync::Arc;
 
 static DARK: AtomicBool = AtomicBool::new(false);
 
-/// The brand colour, taken from the app icon.
-pub const ACCENT: Color32 = Color32::from_rgb(94, 88, 230);
+/// The accent, the same blue as Slate's.
+pub const ACCENT: Color32 = Color32::from_rgb(0, 113, 227);
 
 pub struct Pal {
     pub bg: Color32,
     pub sidebar: Color32,
+    /// Frosted panels: see-through, so the backdrop shows through softly.
     pub group: Color32,
     pub hairline: Color32,
     pub text: Color32,
     pub muted: Color32,
     pub faint: Color32,
     pub accent: Color32,
+    pub accent_hover: Color32,
     pub ok: Color32,
     pub bad: Color32,
     pub warn: Color32,
+    /// Grey fill for quiet buttons and fields.
     pub control: Color32,
     pub control_hover: Color32,
     pub field: Color32,
+    pub switch_on: Color32,
     pub switch_off: Color32,
     pub shadow: Color32,
+    /// Soft colour clouds behind everything.
+    pub blobs: [Color32; 4],
+}
+
+fn rgba(r: u8, g: u8, b: u8, a: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied(r, g, b, (a * 255.0).round() as u8)
 }
 
 pub fn dark() -> bool {
@@ -42,43 +52,110 @@ pub fn dark() -> bool {
 pub fn pal() -> Pal {
     if dark() {
         Pal {
-            bg: Color32::from_rgb(28, 28, 31),
-            sidebar: Color32::from_rgb(36, 36, 40),
-            group: Color32::from_rgb(44, 44, 48),
-            hairline: Color32::from_rgb(60, 60, 66),
-            text: Color32::from_rgb(242, 242, 247),
-            muted: Color32::from_rgb(152, 152, 160),
-            faint: Color32::from_rgb(110, 110, 118),
-            accent: Color32::from_rgb(124, 118, 255),
-            ok: Color32::from_rgb(52, 199, 110),
-            bad: Color32::from_rgb(255, 99, 88),
-            warn: Color32::from_rgb(255, 176, 50),
-            control: Color32::from_rgb(58, 58, 64),
-            control_hover: Color32::from_rgb(70, 70, 77),
-            field: Color32::from_rgb(34, 34, 38),
-            switch_off: Color32::from_rgb(72, 72, 80),
-            shadow: Color32::from_black_alpha(60),
+            bg: Color32::from_rgb(22, 22, 24),
+            sidebar: rgba(36, 36, 40, 0.55),
+            group: rgba(255, 255, 255, 0.022),
+            hairline: rgba(255, 255, 255, 0.09),
+            text: Color32::from_rgb(245, 245, 247),
+            muted: Color32::from_rgb(161, 161, 166),
+            faint: Color32::from_rgb(110, 110, 115),
+            accent: Color32::from_rgb(10, 132, 255),
+            accent_hover: Color32::from_rgb(64, 156, 255),
+            ok: Color32::from_rgb(48, 209, 88),
+            bad: Color32::from_rgb(255, 69, 58),
+            warn: Color32::from_rgb(255, 159, 10),
+            control: rgba(120, 120, 128, 0.24),
+            control_hover: rgba(120, 120, 128, 0.36),
+            field: rgba(0, 0, 0, 0.22),
+            switch_on: Color32::from_rgb(48, 209, 88),
+            switch_off: Color32::from_rgb(57, 57, 61),
+            shadow: Color32::from_black_alpha(70),
+            blobs: [rgba(30, 110, 90, 0.26), rgba(30, 70, 150, 0.30), rgba(100, 50, 140, 0.26), rgba(120, 80, 30, 0.18)],
         }
     } else {
         Pal {
             bg: Color32::from_rgb(245, 245, 247),
-            sidebar: Color32::from_rgb(236, 236, 240),
-            group: Color32::WHITE,
-            hairline: Color32::from_rgb(229, 229, 234),
+            sidebar: rgba(250, 250, 252, 0.55),
+            group: rgba(255, 255, 255, 0.72),
+            hairline: rgba(0, 0, 0, 0.08),
             text: Color32::from_rgb(29, 29, 31),
             muted: Color32::from_rgb(110, 110, 115),
-            faint: Color32::from_rgb(160, 160, 166),
+            faint: Color32::from_rgb(161, 161, 166),
             accent: ACCENT,
-            ok: Color32::from_rgb(36, 160, 84),
-            bad: Color32::from_rgb(224, 64, 52),
-            warn: Color32::from_rgb(214, 136, 0),
-            control: Color32::from_rgb(233, 233, 238),
-            control_hover: Color32::from_rgb(222, 222, 229),
-            field: Color32::WHITE,
-            switch_off: Color32::from_rgb(214, 214, 220),
-            shadow: Color32::from_black_alpha(14),
+            accent_hover: Color32::from_rgb(0, 119, 237),
+            ok: Color32::from_rgb(36, 138, 61),
+            bad: Color32::from_rgb(255, 59, 48),
+            warn: Color32::from_rgb(201, 52, 0),
+            control: rgba(120, 120, 128, 0.12),
+            control_hover: rgba(120, 120, 128, 0.20),
+            field: rgba(255, 255, 255, 0.85),
+            switch_on: Color32::from_rgb(52, 199, 89),
+            switch_off: Color32::from_rgb(229, 229, 234),
+            shadow: Color32::from_black_alpha(12),
+            blobs: [rgba(180, 235, 205, 0.75), rgba(185, 215, 250, 0.80), rgba(225, 208, 250, 0.70), rgba(252, 222, 200, 0.65)],
         }
     }
+}
+
+// ----------------------------------------------------------------- backdrop --
+
+/// A soft round cloud of colour that fades to nothing at its edge.
+pub fn blob(painter: &egui::Painter, center: Pos2, radius: f32, color: Color32) {
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(center, color);
+    let rings = [(0.55, color.gamma_multiply(0.5)), (1.0, Color32::TRANSPARENT)];
+    let n = 48;
+    for (r, c) in rings {
+        for i in 0..n {
+            let a = std::f32::consts::TAU * i as f32 / n as f32;
+            mesh.colored_vertex(center + Vec2::new(a.cos(), a.sin()) * radius * r, c);
+        }
+    }
+    let n = n as u32;
+    for i in 0..n {
+        let j = (i + 1) % n;
+        mesh.add_triangle(0, 1 + i, 1 + j);
+        mesh.add_triangle(1 + i, 1 + n + i, 1 + n + j);
+        mesh.add_triangle(1 + i, 1 + n + j, 1 + j);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Paints the window's backdrop: a calm base colour with pastel clouds, which
+/// the frosted panels let through. Call before any panel is drawn.
+pub fn paint_backdrop(ctx: &egui::Context) {
+    let p = pal();
+    let rect = ctx.screen_rect();
+    let painter = ctx.layer_painter(egui::LayerId::background());
+    painter.rect_filled(rect, 0.0, p.bg);
+    let r = rect.width().max(rect.height()) * 0.55;
+    let at = |x: f32, y: f32| Pos2::new(rect.left() + x * rect.width(), rect.top() + y * rect.height());
+    blob(&painter, at(0.15, 0.20), r, p.blobs[0]);
+    blob(&painter, at(0.85, 0.15), r * 0.9, p.blobs[1]);
+    blob(&painter, at(0.70, 0.85), r, p.blobs[2]);
+    blob(&painter, at(0.10, 0.95), r * 0.8, p.blobs[3]);
+}
+
+// ---------------------------------------------------------- page entrance --
+
+static PAGE_START: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static GROUP_INDEX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Starts the entrance of a new page: its panels fade in one after another.
+pub fn start_page(ctx: &egui::Context) {
+    PAGE_START.store(ctx.input(|i| i.time).to_bits(), Ordering::Relaxed);
+}
+
+/// Opacity for the next panel on the page.
+fn entrance(ui: &Ui) -> f32 {
+    let idx = GROUP_INDEX.fetch_add(1, Ordering::Relaxed) as f64;
+    let now = ui.ctx().input(|i| i.time);
+    let start = f64::from_bits(PAGE_START.load(Ordering::Relaxed));
+    let t = (((now - start) - idx * 0.05) / 0.32).clamp(0.0, 1.0) as f32;
+    if t < 1.0 {
+        ui.ctx().request_repaint();
+    }
+    1.0 - (1.0 - t).powi(3)
 }
 
 // ------------------------------------------------------------------- fonts --
@@ -217,6 +294,19 @@ pub fn setup(ctx: &egui::Context) {
 /// Picks up a change of the Windows light or dark setting. Call every frame.
 pub fn begin_frame(ctx: &egui::Context) {
     DARK.store(ctx.theme() == Theme::Dark, Ordering::Relaxed);
+    GROUP_INDEX.store(0, Ordering::Relaxed);
+}
+
+/// Follows the Appearance setting: "light", "dark", or Windows' own ("system").
+/// GHOSTWRITE_THEME still wins, for screenshots and testing.
+pub fn set_appearance(ctx: &egui::Context, appearance: &str) {
+    let pick = std::env::var("GHOSTWRITE_THEME").unwrap_or_else(|_| appearance.to_string());
+    let pref = match pick.as_str() {
+        "dark" => egui::ThemePreference::Dark,
+        "light" => egui::ThemePreference::Light,
+        _ => egui::ThemePreference::System,
+    };
+    ctx.options_mut(|o| o.theme_preference = pref);
 }
 
 // ---------------------------------------------------------------- controls --
@@ -231,47 +321,57 @@ pub fn page_header(ui: &mut Ui, title: &str, subtitle: &str) {
     ui.add_space(14.0);
 }
 
-/// A small heading above a group.
+/// A small spaced-out capital heading above a group.
 pub fn section(ui: &mut Ui, title: &str) {
-    ui.add_space(10.0);
+    ui.add_space(14.0);
     ui.horizontal(|ui| {
-        ui.add_space(4.0);
-        ui.label(strong(title, 13.0).color(pal().muted));
+        ui.add_space(6.0);
+        ui.label(strong(title.to_uppercase(), 12.0).color(pal().muted).extra_letter_spacing(0.7));
     });
-    ui.add_space(2.0);
+    ui.add_space(4.0);
 }
 
-/// A rounded panel holding rows, like a grouped list.
+fn glass() -> egui::Frame {
+    let p = pal();
+    egui::Frame::default()
+        .fill(p.group)
+        .stroke(Stroke::new(0.8_f32, p.hairline))
+        .corner_radius(16.0)
+        .shadow(Shadow { offset: [0, 2], blur: 12, spread: 0, color: p.shadow })
+}
+
+/// A frosted, rounded panel holding rows, like a grouped list. Panels fade in
+/// one after another when a page opens.
 pub fn group<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
-    let p = pal();
-    egui::Frame::default()
-        .fill(p.group)
-        .stroke(Stroke::new(1.0_f32, if dark() { p.hairline } else { Color32::from_black_alpha(10) }))
-        .corner_radius(12.0)
-        .shadow(Shadow { offset: [0, 1], blur: 6, spread: 0, color: p.shadow })
-        .inner_margin(Margin { left: 16, right: 16, top: 4, bottom: 4 })
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 0.0;
-            add(ui)
-        })
-        .inner
+    let a = entrance(ui);
+    ui.scope(|ui| {
+        ui.multiply_opacity(a);
+        glass()
+            .inner_margin(Margin { left: 16, right: 16, top: 4, bottom: 4 })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 0.0;
+                add(ui)
+            })
+            .inner
+    })
+    .inner
 }
 
-/// A panel with normal padding for free-form content.
+/// A frosted panel with normal padding for free-form content.
 pub fn panel<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
-    let p = pal();
-    egui::Frame::default()
-        .fill(p.group)
-        .stroke(Stroke::new(1.0_f32, if dark() { p.hairline } else { Color32::from_black_alpha(10) }))
-        .corner_radius(12.0)
-        .shadow(Shadow { offset: [0, 1], blur: 6, spread: 0, color: p.shadow })
-        .inner_margin(Margin::same(18))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            add(ui)
-        })
-        .inner
+    let a = entrance(ui);
+    ui.scope(|ui| {
+        ui.multiply_opacity(a);
+        glass()
+            .inner_margin(Margin::same(18))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                add(ui)
+            })
+            .inner
+    })
+    .inner
 }
 
 /// A hairline between rows of a group.
@@ -337,7 +437,7 @@ pub fn switch(ui: &mut Ui, on: &mut bool) -> Response {
     }
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *on, ""));
     let t = ui.ctx().animate_bool_with_time(resp.id, *on, 0.16);
-    let bg = lerp_color(p.switch_off, p.accent, t);
+    let bg = lerp_color(p.switch_off, p.switch_on, t);
     let radius = rect.height() / 2.0;
     let painter = ui.painter();
     painter.rect_filled(rect, radius, bg);
@@ -356,44 +456,104 @@ pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()), l(a.a(), b.a()))
 }
 
-/// A filled button in the accent colour, for the main action of a page.
-pub fn primary(ui: &mut Ui, text: &str) -> Response {
-    let p = pal();
-    let b = egui::Button::new(strong(text, 14.5).color(Color32::WHITE))
-        .fill(p.accent)
-        .stroke(Stroke::NONE)
-        .corner_radius(8.0)
-        .min_size(Vec2::new(0.0, 32.0));
-    let r = ui.add(b);
-    if r.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    r
+#[derive(Clone, Copy, PartialEq)]
+pub enum Kind {
+    Primary,
+    Quiet,
+    Danger,
 }
 
-/// A wide primary button with centred text, for windows with one big action.
-pub fn primary_wide(ui: &mut Ui, text: &str) -> Response {
+/// A rounded button that lightens on hover and dips slightly when pressed.
+fn button(ui: &mut Ui, text: &str, kind: Kind, size: f32, wide: bool) -> Response {
     let p = pal();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 46.0), Sense::click());
-    let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.1);
-    let fill = lerp_color(p.accent, p.accent.gamma_multiply(0.85), hover * 0.6);
-    ui.painter().rect_filled(rect, 10.0, fill);
-    let galley = ui.painter().layout_no_wrap(text.to_owned(), FontId::new(16.0, semibold_family()), Color32::WHITE);
-    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, Color32::WHITE);
-    if resp.hovered() {
+    let font = FontId::new(size, if kind == Kind::Quiet { FontFamily::Proportional } else { semibold_family() });
+    let text_col = match kind {
+        Kind::Primary => Color32::WHITE,
+        Kind::Quiet => p.text,
+        Kind::Danger => p.bad,
+    };
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, text_col);
+    let h = if wide { 46.0 } else { 32.0 };
+    let w = if wide { ui.available_width() } else { galley.size().x + 30.0 };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+    let enabled = ui.is_enabled();
+    let hover = ui.ctx().animate_bool_with_time(resp.id.with("hover"), enabled && resp.hovered(), 0.12);
+    let press = ui.ctx().animate_bool_with_time(resp.id.with("press"), enabled && resp.is_pointer_button_down_on(), 0.08);
+    let (base, over) = match kind {
+        Kind::Primary => (p.accent, p.accent_hover),
+        Kind::Quiet => (p.control, p.control_hover),
+        Kind::Danger => (p.control, rgba(255, 59, 48, if dark() { 0.22 } else { 0.12 })),
+    };
+    let mut fill = lerp_color(base, over, hover);
+    let mut col = text_col;
+    if !enabled {
+        fill = p.control;
+        col = p.faint;
+    }
+    let r = rect.shrink(1.5 * press);
+    let radius = if wide { 14.0 } else { 10.0 };
+    if kind == Kind::Primary && enabled {
+        ui.painter().rect_filled(r.translate(Vec2::new(0.0, 1.0)), radius, Color32::from_black_alpha(18));
+    }
+    ui.painter().rect_filled(r, radius, fill);
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), FontId::new(size - press * 0.4, if kind == Kind::Quiet { FontFamily::Proportional } else { semibold_family() }), col);
+    ui.painter().galley(r.center() - galley.size() / 2.0, galley, col);
+    if resp.hovered() && enabled {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp
 }
 
+/// The main action of a page, in the accent colour.
+pub fn primary(ui: &mut Ui, text: &str) -> Response {
+    button(ui, text, Kind::Primary, 14.0, false)
+}
+
+/// A wide button for windows with one big action.
+pub fn primary_wide(ui: &mut Ui, text: &str) -> Response {
+    button(ui, text, Kind::Primary, 16.0, true)
+}
+
 /// A quiet grey button.
 pub fn secondary(ui: &mut Ui, text: &str) -> Response {
-    ui.add(egui::Button::new(RichText::new(text).size(14.0)).min_size(Vec2::new(0.0, 30.0)))
+    button(ui, text, Kind::Quiet, 14.0, false)
 }
 
 /// A quiet button with red text, for actions that remove things.
 pub fn destructive(ui: &mut Ui, text: &str) -> Response {
-    ui.add(egui::Button::new(RichText::new(text).size(14.0).color(pal().bad)).min_size(Vec2::new(0.0, 30.0)))
+    button(ui, text, Kind::Danger, 14.0, false)
+}
+
+/// Picks one of a few options, with a thumb that glides to the chosen one.
+/// Returns true when the choice changed.
+pub fn segmented(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&str]) -> bool {
+    let p = pal();
+    let font = FontId::proportional(13.5);
+    let seg_w = options
+        .iter()
+        .map(|o| ui.painter().layout_no_wrap(o.to_string(), font.clone(), p.text).size().x + 28.0)
+        .fold(0.0f32, f32::max);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(seg_w * options.len() as f32 + 4.0, 32.0), Sense::hover());
+    ui.painter().rect_filled(rect, 9.0, p.control);
+    let x = ui.ctx().animate_value_with_time(egui::Id::new(id), *selected as f32, 0.2);
+    let thumb = Rect::from_min_size(Pos2::new(rect.left() + 2.0 + x * seg_w, rect.top() + 2.0), Vec2::new(seg_w, 28.0));
+    ui.painter().rect_filled(thumb.translate(Vec2::new(0.0, 1.0)), 7.0, Color32::from_black_alpha(20));
+    ui.painter().rect_filled(thumb, 7.0, if dark() { Color32::from_rgb(99, 99, 102) } else { Color32::WHITE });
+    let mut changed = false;
+    for (i, o) in options.iter().enumerate() {
+        let r = Rect::from_min_size(Pos2::new(rect.left() + 2.0 + i as f32 * seg_w, rect.top() + 2.0), Vec2::new(seg_w, 28.0));
+        let resp = ui.interact(r, egui::Id::new(id).with(i), Sense::click());
+        if resp.clicked() && *selected != i {
+            *selected = i;
+            changed = true;
+        }
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let f = if *selected == i { FontId::new(13.5, semibold_family()) } else { font.clone() };
+        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, *o, f, p.text);
+    }
+    changed
 }
 
 /// A small rounded label, like "On" or "In use".

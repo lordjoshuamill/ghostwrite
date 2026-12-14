@@ -199,6 +199,7 @@ impl App {
 
         let (tx, rx) = channel();
         let cfg = config::load();
+        crate::ui_kit::set_appearance(ctx, &cfg.appearance);
         let logo = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-256.png")).ok().map(|i| {
             let img = egui::ColorImage::from_rgba_unmultiplied([i.width as usize, i.height as usize], &i.rgba);
             ctx.load_texture("logo", img, egui::TextureOptions::LINEAR)
@@ -496,6 +497,7 @@ impl App {
                             self.start_update(rel.clone(), ctx);
                             self.page = Page::About;
                             self.page_since = Instant::now();
+                            crate::ui_kit::start_page(ctx);
                         }
                     },
                 );
@@ -503,29 +505,47 @@ impl App {
             ui.add_space(12.0);
         }
         let (state, line, col) = self.status_text();
-        panel(ui, |ui| {
-            ui.horizontal(|ui| {
-                if let Some(logo) = &self.logo {
-                    ui.add(egui::Image::new((logo.id(), egui::vec2(56.0, 56.0))).corner_radius(13.0));
+        // A calm hero, like Slate's: the icon with a soft glow, where things
+        // stand in one line, and the one action that matters.
+        let a = ctx.animate_bool_with_time(egui::Id::new("hero-in"), true, 0.4);
+        ui.vertical_centered(|ui| {
+            ui.add_space(10.0);
+            if let Some(logo) = &self.logo {
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(84.0, 84.0), egui::Sense::hover());
+                let glow = if dark() { Color32::from_rgba_unmultiplied(94, 88, 255, 90) } else { Color32::from_rgba_unmultiplied(94, 88, 230, 70) };
+                crate::ui_kit::blob(ui.painter(), rect.center() + egui::vec2(0.0, 10.0), 70.0, glow);
+                let size = 76.0 + 4.0 * a;
+                let img = egui::Rect::from_center_size(rect.center(), egui::vec2(size, size));
+                egui::Image::new((logo.id(), img.size())).corner_radius(18.0).paint_at(ui, img);
+            }
+            ui.add_space(10.0);
+            let title = match state {
+                "On" => "Ghostwrite is on.",
+                "Paused" => "Ghostwrite is paused.",
+                _ => "Ghostwrite isn't running.",
+            };
+            ui.label(display(title, 32.0));
+            ui.add_space(8.0);
+            // Status pill with a coloured dot.
+            let galley = ui.painter().layout_no_wrap(line.to_string(), egui::FontId::proportional(13.5), pal().muted);
+            let (pill, _) = ui.allocate_exact_size(galley.size() + egui::vec2(40.0, 14.0), egui::Sense::hover());
+            ui.painter().rect_filled(pill, pill.height() / 2.0, pal().control);
+            ui.painter().circle_filled(egui::pos2(pill.left() + 15.0, pill.center().y), 4.0, col);
+            ui.painter().galley(egui::pos2(pill.left() + 27.0, pill.center().y - galley.size().y / 2.0), galley, pal().muted);
+            ui.add_space(14.0);
+            if !self.running {
+                if primary(ui, "Start Ghostwrite").clicked() {
+                    system::start_background();
+                    self.last_status = Instant::now() - Duration::from_secs(60);
                 }
-                ui.add_space(4.0);
-                ui.vertical(|ui| {
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.label(display("Ghostwrite", 24.0));
-                        badge(ui, state, col);
-                    });
-                    ui.label(muted(line));
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if self.running {
-                        switch(ui, &mut self.cfg.enabled);
-                    } else if primary(ui, "Start Ghostwrite").clicked() {
-                        system::start_background();
-                        self.last_status = Instant::now() - Duration::from_secs(60);
-                    }
-                });
-            });
+            } else if self.cfg.enabled {
+                if secondary(ui, "Pause suggestions").clicked() {
+                    self.cfg.enabled = false;
+                }
+            } else if primary(ui, "Turn suggestions on").clicked() {
+                self.cfg.enabled = true;
+            }
+            ui.add_space(6.0);
         });
 
         section(ui, "Status");
@@ -1114,6 +1134,18 @@ impl App {
     fn about(&mut self, ui: &mut egui::Ui) {
         page_header(ui, "General", "");
         group(ui, |ui| {
+            let mut pick = match self.cfg.appearance.as_str() {
+                "light" => 1,
+                "dark" => 2,
+                _ => 0,
+            };
+            row(ui, "Appearance", "Follow Windows, or always light or dark.", |ui| {
+                if segmented(ui, "appearance", &mut pick, &["System", "Light", "Dark"]) {
+                    self.cfg.appearance = ["system", "light", "dark"][pick].to_string();
+                    crate::ui_kit::set_appearance(ui.ctx(), &self.cfg.appearance);
+                }
+            });
+            divider(ui);
             let mut auto = self.autostart;
             if switch_row(ui, "Start with Windows", "Open Ghostwrite in the background when you sign in.", &mut auto) {
                 system::set_autostart(auto);
@@ -1216,9 +1248,10 @@ impl App {
 impl App {
     fn installer(&mut self, ctx: &egui::Context) {
         crate::ui_kit::begin_frame(ctx);
+        crate::ui_kit::paint_backdrop(ctx);
         let p = pal();
         egui::CentralPanel::default()
-            .frame(egui::Frame::default().fill(p.bg).inner_margin(egui::Margin::symmetric(32, 26)))
+            .frame(egui::Frame::default().fill(Color32::TRANSPARENT).inner_margin(egui::Margin::symmetric(32, 26)))
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
                     if let Some(logo) = &self.logo {
@@ -1324,6 +1357,7 @@ impl App {
             return;
         }
         crate::ui_kit::begin_frame(ctx);
+        crate::ui_kit::paint_backdrop(ctx);
         let p = pal();
         self.handle_messages();
         self.refresh_status(ctx);
@@ -1336,7 +1370,7 @@ impl App {
         egui::SidePanel::left("nav")
             .resizable(false)
             .exact_width(220.0)
-            .frame(egui::Frame::default().fill(p.sidebar).inner_margin(egui::Margin { left: 12, right: 12, top: 16, bottom: 12 }))
+            .frame(egui::Frame::default().fill(p.sidebar).stroke(egui::Stroke::new(0.8_f32, p.hairline)).inner_margin(egui::Margin { left: 12, right: 12, top: 16, bottom: 12 }))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.add_space(4.0);
@@ -1365,6 +1399,7 @@ impl App {
                     if nav_item(ui, icon, label, self.page == pg).clicked() && self.page != pg {
                         self.page = pg;
                         self.page_since = Instant::now();
+                        crate::ui_kit::start_page(ctx);
                     }
                 }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
@@ -1376,7 +1411,7 @@ impl App {
             });
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::default().fill(p.bg).inner_margin(egui::Margin { left: 36, right: 20, top: 18, bottom: 0 }))
+            .frame(egui::Frame::default().fill(Color32::TRANSPARENT).inner_margin(egui::Margin { left: 36, right: 20, top: 18, bottom: 0 }))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     // A comfortable reading width, with room for the scroll bar.
@@ -1388,7 +1423,6 @@ impl App {
                     if t < 1.0 {
                         ctx.request_repaint();
                     }
-                    ui.set_opacity(0.25 + 0.75 * ease);
                     ui.add_space(8.0 + 10.0 * (1.0 - ease));
                     match self.page {
                         Page::Home => self.home(ui, ctx),
