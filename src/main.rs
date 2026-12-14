@@ -18,6 +18,8 @@ mod spell;
 mod text;
 mod uia;
 mod update;
+mod net;
+mod library;
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
@@ -155,6 +157,18 @@ fn main() {
             }
             Err(e) => {
                 config::log(&format!("update self-test failed: {e}"));
+                std::process::exit(1);
+            }
+        }
+    }
+    if has("--library-selftest") {
+        match library::selftest() {
+            Ok(m) => {
+                config::log(&format!("library self-test: {m}"));
+                std::process::exit(0)
+            }
+            Err(e) => {
+                config::log(&format!("library self-test failed: {e}"));
                 std::process::exit(1);
             }
         }
@@ -819,6 +833,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 }
 
 struct Look {
+    hint_font: HFONT,
+    hint: COLORREF,
+    key_hint: bool,
     font: HFONT,
     bg: COLORREF,
     fg: COLORREF,
@@ -856,11 +873,26 @@ unsafe fn look(anchor: &uia::Anchor) -> Look {
         DEFAULT_CHARSET.0 as u32,
         OUT_DEFAULT_PRECIS.0 as u32,
         CLIP_DEFAULT_PRECIS.0 as u32,
-        ANTIALIASED_QUALITY.0 as u32,
+        CLEARTYPE_QUALITY.0 as u32,
         (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
         PCWSTR(name.as_ptr()),
     );
-    Look { font, bg, fg, mirror }
+    // The key hint: smaller, semibold, in a softer grey than the suggestion.
+    let hint_font = CreateFontW(
+        -((line_h as f32 * 0.5).max(9.0) as i32),
+        0, 0, 0,
+        FW_SEMIBOLD.0 as i32,
+        0, 0, 0,
+        DEFAULT_CHARSET.0 as u32,
+        OUT_DEFAULT_PRECIS.0 as u32,
+        CLIP_DEFAULT_PRECIS.0 as u32,
+        CLEARTYPE_QUALITY.0 as u32,
+        (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+        w!("Segoe UI"),
+    );
+    let soft = |c: f32| (c + (target - c) * 0.28) as u32;
+    let hint = COLORREF(soft(r) | (soft(g) << 8) | (soft(b) << 16));
+    Look { font, hint_font, bg, fg, hint, mirror, key_hint: cfg.key_hint }
 }
 
 unsafe fn show(hwnd: HWND) {
@@ -878,18 +910,21 @@ unsafe fn show(hwnd: HWND) {
     let wide: Vec<u16> = text.encode_utf16().collect();
     let mut size = SIZE::default();
     let _ = GetTextExtentPoint32W(dc, &wide, &mut size);
+    let hint_w = hint_width(dc, &lk);
     SelectObject(dc, old);
     ReleaseDC(hwnd, dc);
     let _ = DeleteObject(lk.font);
+    let _ = DeleteObject(lk.hint_font);
+    size.cx += hint_w;
 
-    let pad = if lk.mirror { 6 } else { 1 };
+    let pad = if lk.mirror { 10 } else { 1 };
     let (x, y, h) = match anchor {
         uia::Anchor::Caret(r) => (r.right + 1, r.top, (r.bottom - r.top).max(size.cy)),
         uia::Anchor::Below(r) => {
             // Big fields (whole documents) can end off screen; keep the box visible.
             let screen_h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-            let h = size.cy + 2 * pad;
-            (r.left.max(0), (r.bottom + 2).min(screen_h - h - 48), h)
+            let h = size.cy + 12;
+            (r.left.max(0), (r.bottom + 4).min(screen_h - h - 48), h)
         }
     };
     // A new suggestion fades in over about 75 ms; one you're typing through
@@ -899,9 +934,30 @@ unsafe fn show(hwnd: HWND) {
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 52, LWA_ALPHA);
         SetTimer(hwnd, TIMER_FADE, 15, None);
     }
-    let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, size.cx + 2 * pad, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    let width = size.cx + 2 * pad;
+    let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    // Under the field, the suggestion sits in a small rounded bubble.
+    if lk.mirror {
+        let rgn = CreateRoundRectRgn(0, 0, width + 1, h + 1, 12, 12);
+        let _ = SetWindowRgn(hwnd, rgn, true);
+    } else {
+        let _ = SetWindowRgn(hwnd, None, true);
+    }
     let _ = InvalidateRect(hwnd, None, true);
     VISIBLE.store(true, Ordering::SeqCst);
+}
+
+/// The width of the key hint, including the gap before it; 0 when it's off.
+unsafe fn hint_width(dc: HDC, lk: &Look) -> i32 {
+    if !lk.key_hint {
+        return 0;
+    }
+    let old = SelectObject(dc, lk.hint_font);
+    let label: Vec<u16> = "tab".encode_utf16().collect();
+    let mut sz = SIZE::default();
+    let _ = GetTextExtentPoint32W(dc, &label, &mut sz);
+    SelectObject(dc, old);
+    sz.cx + 10 + 8
 }
 
 unsafe fn paint(hwnd: HWND) {
@@ -915,14 +971,16 @@ unsafe fn paint(hwnd: HWND) {
         let lk = look(&anchor);
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
-        let brush = CreateSolidBrush(lk.bg);
+        let bg = if lk.mirror { COLORREF(0x00F9F8F7) } else { lk.bg };
+        let brush = CreateSolidBrush(bg);
         FillRect(dc, &rc, brush);
         let _ = DeleteObject(brush);
         if lk.mirror {
-            let pen = CreatePen(PS_SOLID, 1, COLORREF(0x00B0B0B0));
+            // A hairline edge around the bubble.
+            let pen = CreatePen(PS_SOLID, 1, COLORREF(0x00DCD8D6));
             let op = SelectObject(dc, pen);
             let ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
-            let _ = Rectangle(dc, rc.left, rc.top, rc.right, rc.bottom);
+            let _ = RoundRect(dc, rc.left, rc.top, rc.right, rc.bottom, 12, 12);
             SelectObject(dc, op);
             SelectObject(dc, ob);
             let _ = DeleteObject(pen);
@@ -931,11 +989,35 @@ unsafe fn paint(hwnd: HWND) {
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, lk.fg);
         let mut wide: Vec<u16> = text.encode_utf16().collect();
-        let pad = if lk.mirror { 6 } else { 1 };
+        let pad = if lk.mirror { 10 } else { 1 };
+        let mut size = SIZE::default();
+        let _ = GetTextExtentPoint32W(dc, &wide, &mut size);
         let mut trc = RECT { left: rc.left + pad, top: rc.top, right: rc.right, bottom: rc.bottom };
         DrawTextW(dc, &mut wide, &mut trc, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_LEFT);
+        // A small rounded "tab" key after the text, so it's clear how to take it.
+        if lk.key_hint {
+            SelectObject(dc, lk.hint_font);
+            let label: Vec<u16> = "tab".encode_utf16().collect();
+            let mut hs = SIZE::default();
+            let _ = GetTextExtentPoint32W(dc, &label, &mut hs);
+            let left = rc.left + pad + size.cx + 8;
+            let mid = (rc.top + rc.bottom) / 2;
+            let key = RECT { left, top: mid - hs.cy / 2 - 2, right: left + hs.cx + 10, bottom: mid + hs.cy / 2 + 2 };
+            let pen = CreatePen(PS_SOLID, 1, lk.hint);
+            let op = SelectObject(dc, pen);
+            let ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+            let _ = RoundRect(dc, key.left, key.top, key.right, key.bottom, 7, 7);
+            SelectObject(dc, op);
+            SelectObject(dc, ob);
+            let _ = DeleteObject(pen);
+            SetTextColor(dc, lk.hint);
+            let mut label = label;
+            let mut krc = key;
+            DrawTextW(dc, &mut label, &mut krc, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+        }
         SelectObject(dc, old);
         let _ = DeleteObject(lk.font);
+        let _ = DeleteObject(lk.hint_font);
     }
     let _ = EndPaint(hwnd, &ps);
 }

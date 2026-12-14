@@ -10,13 +10,6 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 
-/// Base models continue your text; chat models tend to answer it, which reads as off topic.
-const RECOMMENDED: [(&str, &str); 4] = [
-    ("qwen2.5:0.5b-base", "Best for suggestions on most PCs. Continues your writing. Fast. About 400 MB."),
-    ("gemma3:1b", "Google's small open model. Fast, and good with many languages. A chat model. About 800 MB."),
-    ("qwen2.5:1.5b", "Smarter but slower. A chat model, so suggestions can drift. About 1 GB."),
-    ("gemma4:e2b", "Google's model that Cotypist uses. Strong but heavy: needs a fast PC. About 4.6 GB."),
-];
 
 /// The model the app recommends for autocomplete.
 const BEST_MODEL: &str = "qwen2.5:0.5b-base";
@@ -39,6 +32,7 @@ enum Msg {
     UpdateDownloaded(Result<std::path::PathBuf, String>),
     Pull { model: String, done: f32, status: String, finished: bool },
     Suggestion { for_text: String, text: Option<String> },
+    Hf { query: String, res: Result<Vec<crate::library::HfModel>, String> },
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -101,8 +95,14 @@ pub fn run(mode: Mode) -> eframe::Result<()> {
             let v = match mode {
                 Mode::Settings => v
                     .with_title(system::SETTINGS_TITLE)
-                    .with_inner_size([940.0, 680.0])
-                    .with_min_inner_size([760.0, 520.0]),
+                    // GHOSTWRITE_SIZE=1400x900 opens it larger, for screenshots.
+                    .with_inner_size(
+                        std::env::var("GHOSTWRITE_SIZE")
+                            .ok()
+                            .and_then(|s| s.split_once('x').and_then(|(w, h)| Some([w.parse().ok()?, h.parse().ok()?])))
+                            .unwrap_or([1060.0, 740.0]),
+                    )
+                    .with_min_inner_size([780.0, 540.0]),
                 Mode::Installer => v
                     .with_title("Install Ghostwrite")
                     .with_inner_size([480.0, 560.0])
@@ -152,7 +152,8 @@ struct App {
     /// Downloaded models and their sizes in bytes.
     models: Vec<(String, u64)>,
     refreshing: bool,
-    new_model: String,
+    /// When the list of open apps was last read.
+    running_apps_at: Option<Instant>,
     confirm_remove: Option<String>,
     last_status: Instant,
     running: bool,
@@ -186,6 +187,18 @@ struct App {
     /// The check started on its own when the window opened (stays quiet if it fails).
     update_auto: bool,
     update_started: bool,
+    /// Set to 1 to pause the running download, 2 to cancel it.
+    pull_ctl: Option<std::sync::Arc<std::sync::atomic::AtomicU8>>,
+    /// A paused download and how far it got.
+    paused: Option<(String, f32)>,
+    /// Library: 0 for Ghostwrite's picks, 1 for Hugging Face.
+    lib_source: usize,
+    lib_query: String,
+    lib_sel: usize,
+    lib_changed: Option<Instant>,
+    hf: Option<Result<Vec<crate::library::HfModel>, String>>,
+    hf_for: Option<String>,
+    hf_busy: bool,
     /// The welcome walkthrough's step, while it's showing.
     welcome: Option<usize>,
     welcome_since: Instant,
@@ -224,7 +237,7 @@ impl App {
             ollama_up: None,
             models: Vec::new(),
             refreshing: false,
-            new_model: String::new(),
+            running_apps_at: None,
             confirm_remove: None,
             last_status: Instant::now() - Duration::from_secs(60),
             running: system::background_running(),
@@ -256,9 +269,18 @@ impl App {
             },
             welcome_since: Instant::now(),
             welcome_dir: 1.0,
+            pull_ctl: None,
+            paused: None,
+            lib_source: 0,
+            lib_query: String::new(),
+            lib_sel: 0,
+            lib_changed: None,
+            hf: None,
+            hf_for: None,
+            hf_busy: false,
         };
         // Someone new sees the welcome walkthrough first.
-        if mode == Mode::Settings && !app.cfg.onboarded && app.welcome.is_none() {
+        if mode == Mode::Settings && !app.cfg.onboarded && app.welcome.is_none() && std::env::var("GHOSTWRITE_PAGE").is_err() {
             app.welcome = Some(0);
         }
         app
@@ -305,7 +327,14 @@ impl App {
         if self.pulling.is_some() {
             return;
         }
-        self.pulling = Some((model.to_string(), 0.0, "Starting".into()));
+        let start = match &self.paused {
+            Some((m, d)) if m == model => *d,
+            _ => 0.0,
+        };
+        self.paused = None;
+        self.pulling = Some((model.to_string(), start, "Starting".into()));
+        let ctl = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        self.pull_ctl = Some(ctl.clone());
         let url = format!("{}/api/pull", self.cfg.ollama_url.trim_end_matches('/'));
         let model = model.to_string();
         let tx = self.tx.clone();
@@ -320,6 +349,13 @@ impl App {
                 Ok(r) => {
                     let reader = std::io::BufReader::new(r.into_reader());
                     for line in reader.lines().map_while(Result::ok) {
+                        // Stopping reading closes the connection, which stops
+                        // Ollama. It keeps what it has, so a later pull resumes.
+                        match ctl.load(std::sync::atomic::Ordering::Relaxed) {
+                            1 => return send(-1.0, "Paused".into(), true),
+                            2 => return send(-1.0, "Cancelled".into(), true),
+                            _ => {}
+                        }
                         let v: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
                         if let Some(err) = v["error"].as_str() {
                             send(0.0, format!("Failed: {err}"), true);
@@ -442,8 +478,20 @@ impl App {
                     self.models = models;
                 }
                 Msg::Pull { model, done, status, finished } => {
-                    if finished {
+                    if finished && status == "Paused" {
+                        let got = self.pulling.as_ref().map(|p| p.1).unwrap_or(0.0);
                         self.pulling = None;
+                        self.pull_ctl = None;
+                        self.paused = Some((model, got));
+                    } else if finished && status == "Cancelled" {
+                        self.pulling = None;
+                        self.pull_ctl = None;
+                        if self.switch_after_pull.as_deref() == Some(model.as_str()) {
+                            self.switch_after_pull = None;
+                        }
+                    } else if finished {
+                        self.pulling = None;
+                        self.pull_ctl = None;
                         if !status.starts_with("Failed") && self.switch_after_pull.as_deref() == Some(model.as_str()) {
                             self.cfg.model = model.clone();
                             self.switch_after_pull = None;
@@ -457,6 +505,13 @@ impl App {
                             p.1 = done;
                         }
                         p.2 = status;
+                    }
+                }
+                Msg::Hf { query, res } => {
+                    self.hf_busy = false;
+                    if query == self.lib_query.trim() {
+                        self.hf = Some(res);
+                        self.lib_sel = 0;
                     }
                 }
                 Msg::Suggestion { for_text, text } => {
@@ -554,8 +609,9 @@ impl App {
 
         section(ui, "Status");
         group(ui, |ui| {
-            row(
+            row_icon(
                 ui,
+                Icon::Bolt,
                 "Ghostwrite",
                 if self.running { "Running in the background" } else { "Not running" },
                 |ui| {
@@ -572,7 +628,7 @@ impl App {
                 Some(false) => "Not answering. Open Ollama from the Start menu, or get it here.",
                 None => "Checking…",
             };
-            row(ui, "Ollama", ollama_line, |ui| match self.ollama_up {
+            row_icon(ui, Icon::Chip, "Ollama", ollama_line, |ui| match self.ollama_up {
                 Some(true) => badge(ui, "Ready", p.ok),
                 Some(false) => {
                     if primary(ui, "Get Ollama").clicked() {
@@ -589,7 +645,7 @@ impl App {
                 Some(false) => format!("{model} isn't downloaded yet"),
                 None => model.clone(),
             };
-            row(ui, "Model", &model_line, |ui| match has_model {
+            row_icon(ui, Icon::Cube, "Model", &model_line, |ui| match has_model {
                 Some(true) => badge(ui, "Ready", p.ok),
                 Some(false) => {
                     if self.ollama_up == Some(true)
@@ -601,14 +657,14 @@ impl App {
                 }
                 None => {}
             });
-            if self.pulling.is_some() {
+            if self.pulling.is_some() || self.paused.is_some() {
                 divider(ui);
-                self.pull_progress(ui);
+                self.pull_progress(ui, ctx);
             }
             if !self.cfg.model.contains("base") && self.ollama_up == Some(true) {
                 divider(ui);
                 let tip = format!("{} is a chat model, so suggestions can wander off topic. {BEST_MODEL} is made to continue your writing.", self.cfg.model);
-                row(ui, "Better suggestions", &tip, |ui| {
+                row_icon(ui, Icon::Sparkle, "Better suggestions", &tip, |ui| {
                     if self.model_installed(BEST_MODEL) {
                         if primary(ui, "Use it").clicked() {
                             self.cfg.model = BEST_MODEL.to_string();
@@ -667,10 +723,9 @@ impl App {
         let edit = egui::TextEdit::multiline(&mut self.try_text)
             .desired_rows(4)
             .desired_width(f32::INFINITY)
-            .margin(egui::Margin::same(12))
             .font(egui::FontId::proportional(15.0))
             .hint_text("Dear team, I wanted to let you know that");
-        let resp = ui.add(edit);
+        let resp = text_field(ui, edit);
         if accept_all || accept_word {
             resp.request_focus();
         }
@@ -715,10 +770,19 @@ impl App {
         });
     }
 
-    fn pull_progress(&mut self, ui: &mut egui::Ui) {
+    fn stop_pull(&mut self, how: u8) {
+        if let Some(c) = &self.pull_ctl {
+            c.store(how, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// The download in progress or paused, with Pause, Resume and Cancel.
+    fn pull_progress(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let p = pal();
         let mut clear = false;
-        if let Some((m, done, status)) = &self.pulling {
+        let mut resume = None;
+        let mut cancel_paused = false;
+        if let Some((m, done, status)) = self.pulling.clone() {
             ui.add_space(10.0);
             if status.starts_with("Failed") {
                 ui.horizontal(|ui| {
@@ -730,20 +794,76 @@ impl App {
                     });
                 });
             } else {
+                let stopping = self.pull_ctl.as_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed) != 0).unwrap_or(false);
                 ui.horizontal(|ui| {
-                    ui.label(format!("Downloading {m}"));
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
+                    icon_tile(ui.painter(), r, Icon::Download);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.label(format!("Downloading {m}"));
+                        let what = if stopping { "Stopping…".to_string() } else { format!("{:.0}%", done * 100.0) };
+                        ui.label(small_muted(what));
+                    });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(small_muted(format!("{:.0}%", done * 100.0)));
+                        ui.add_enabled_ui(!stopping, |ui| {
+                            if destructive(ui, "Cancel").clicked() {
+                                self.stop_pull(2);
+                            }
+                            if secondary(ui, "Pause").clicked() {
+                                self.stop_pull(1);
+                            }
+                        });
                     });
                 });
-                ui.add_space(6.0);
-                progress(ui, *done);
+                ui.add_space(8.0);
+                progress(ui, done);
             }
+            ui.add_space(10.0);
+        } else if let Some((m, done)) = self.paused.clone() {
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
+                icon_tile(ui.painter(), r, Icon::Download);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.label(format!("{m} is paused"));
+                    ui.label(small_muted(format!("{:.0}% done. Resume carries on where it stopped.", done * 100.0)));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if destructive(ui, "Cancel").clicked() {
+                        cancel_paused = true;
+                    }
+                    if primary(ui, "Resume").clicked() {
+                        resume = Some(m.clone());
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            progress(ui, done);
             ui.add_space(10.0);
         }
         if clear {
             self.pulling = None;
         }
+        if cancel_paused {
+            self.paused = None;
+        }
+        if let Some(m) = resume {
+            self.start_pull(&m, ctx);
+        }
+    }
+
+    /// The list of open apps, read again every few seconds while it's used.
+    fn open_apps(&mut self) -> Vec<String> {
+        if self.running_apps_at.map(|t| t.elapsed() > Duration::from_secs(5)).unwrap_or(true) {
+            self.running_apps = system::running_apps();
+            self.running_apps_at = Some(Instant::now());
+        }
+        self.running_apps.clone()
+    }
+
+    fn downloading(&self) -> bool {
+        self.pulling.as_ref().map(|p| !p.2.starts_with("Failed")).unwrap_or(false)
     }
 
     fn you(&mut self, ui: &mut egui::Ui) {
@@ -751,14 +871,18 @@ impl App {
 
         section(ui, "About you");
         panel(ui, |ui| {
-            ui.label(muted("A few sentences about who you are and how you write. Every suggestion gets this note."));
-            ui.add_space(8.0);
-            ui.add(
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
+                icon_tile(ui.painter(), r, Icon::Person);
+                ui.add(egui::Label::new(muted("A few sentences about who you are and how you write. Every suggestion gets this note.")).wrap());
+            });
+            ui.add_space(10.0);
+            text_field(
+                ui,
                 egui::TextEdit::multiline(&mut self.cfg.about_you)
                     .hint_text("I'm a designer. I write short, friendly messages and use British spelling.")
                     .desired_rows(3)
                     .desired_width(f32::INFINITY)
-                    .margin(egui::Margin::same(10))
                     .char_limit(400),
             );
             ui.add_space(6.0);
@@ -770,31 +894,12 @@ impl App {
             ui.label(muted("Added in that app only, like \"Reply in English\" for WhatsApp or \"Formal, for clients\" for Outlook."));
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
-                let combo = egui::ComboBox::from_id_salt("note_app")
-                    .width(170.0)
-                    .selected_text(if self.note_app.is_empty() { "Choose an app".to_string() } else { self.note_app.clone() })
-                    .show_ui(ui, |ui| {
-                        let mut picked = None;
-                        for a in &self.running_apps {
-                            if ui.selectable_label(false, a).clicked() {
-                                picked = Some(a.clone());
-                            }
-                        }
-                        picked
-                    });
-                if combo.response.clicked() {
-                    self.running_apps = system::running_apps();
+                let apps = self.open_apps();
+                let shown = if self.note_app.is_empty() { "Choose an app".to_string() } else { self.note_app.clone() };
+                if let Some(i) = dropdown(ui, "note_app", &shown, &apps, 190.0) {
+                    self.note_app = apps[i].clone();
                 }
-                if let Some(Some(a)) = combo.inner {
-                    self.note_app = a;
-                }
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.note_text)
-                        .hint_text("Reply in English")
-                        .desired_width(220.0)
-                        .margin(egui::Margin::symmetric(8, 6))
-                        .char_limit(300),
-                );
+                text_field(ui, egui::TextEdit::singleline(&mut self.note_text).hint_text("Reply in English").desired_width(220.0).char_limit(300));
                 let app = self.note_app.trim().to_lowercase();
                 let ok = !app.is_empty() && !self.note_text.trim().is_empty();
                 if ui.add_enabled_ui(ok, |ui| primary(ui, "Add")).inner.clicked() {
@@ -813,7 +918,7 @@ impl App {
                 for (i, (app, note)) in self.cfg.app_notes.iter().enumerate() {
                     let name = crate::text::friendly_app_name(app);
                     let title = if name.is_empty() { app.clone() } else { name };
-                    row(ui, &title, note, |ui| {
+                    row_icon(ui, Icon::Note, &title, note, |ui| {
                         if secondary(ui, "Remove").clicked() {
                             remove = Some(app.clone());
                         }
@@ -831,12 +936,15 @@ impl App {
         section(ui, "Learning");
         group(ui, |ui| {
             let mut on = self.cfg.learning;
-            if switch_row(
+            let mut flipped = false;
+            row_icon(
                 ui,
+                Icon::Sparkle,
                 "Learn from what you type",
                 "Keeps sentences you finish and shows the model a few similar ones, so it picks up your names, phrases and tone. Skips anything that looks like a password, number, email or link.",
-                &mut on,
-            ) {
+                |ui| flipped = switch(ui, &mut on).changed(),
+            );
+            if flipped {
                 self.cfg.learning = on;
                 if on {
                     self.kept = crate::memory::count();
@@ -848,7 +956,7 @@ impl App {
                 1 => "1 sentence learned".to_string(),
                 n => format!("{n} sentences learned"),
             };
-            row(ui, &kept, "Encrypted with your Windows account on this PC. Nothing is uploaded.", |ui| {
+            row_icon(ui, Icon::Lock, &kept, "Encrypted with your Windows account on this PC. Nothing is uploaded.", |ui| {
                 if self.confirm_forget {
                     if destructive(ui, "Forget it all").clicked() {
                         crate::memory::forget();
@@ -873,12 +981,15 @@ impl App {
         section(ui, "Web-based apps");
         group(ui, |ui| {
             let mut on = self.web_apps;
-            if switch_row(
+            let mut flipped = false;
+            row_icon(
                 ui,
+                Icon::Globe,
                 "WhatsApp, Teams and other web-based apps",
                 "These apps keep their text to themselves unless accessibility is switched on for them. This turns it on for your Windows account. They may use a little more memory.",
-                &mut on,
-            ) {
+                |ui| flipped = switch(ui, &mut on).changed(),
+            );
+            if flipped {
                 system::set_web_apps(on);
                 self.web_apps = system::web_apps_enabled();
                 self.web_apps_changed = true;
@@ -897,31 +1008,13 @@ impl App {
         section(ui, "Turn off in an app");
         panel(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                let combo = egui::ComboBox::from_id_salt("running")
-                    .width(200.0)
-                    .selected_text(if self.new_app.is_empty() { "Choose an open app".to_string() } else { self.new_app.clone() })
-                    .show_ui(ui, |ui| {
-                        let mut picked = None;
-                        for a in &self.running_apps {
-                            if ui.selectable_label(false, a).clicked() {
-                                picked = Some(a.clone());
-                            }
-                        }
-                        picked
-                    });
-                if combo.response.clicked() {
-                    self.running_apps = system::running_apps();
-                }
-                if let Some(Some(a)) = combo.inner {
-                    self.new_app = a;
+                let apps = self.open_apps();
+                let shown = if self.new_app.is_empty() { "Choose an open app".to_string() } else { self.new_app.clone() };
+                if let Some(i) = dropdown(ui, "running", &shown, &apps, 210.0) {
+                    self.new_app = apps[i].clone();
                 }
                 ui.label(muted("or type"));
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.new_app)
-                        .hint_text("notepad.exe")
-                        .desired_width(150.0)
-                        .margin(egui::Margin::symmetric(8, 6)),
-                );
+                text_field(ui, egui::TextEdit::singleline(&mut self.new_app).hint_text("notepad.exe").desired_width(150.0));
                 let name = self.new_app.trim().to_lowercase();
                 if ui.add_enabled_ui(!name.is_empty(), |ui| primary(ui, "Turn off")).inner.clicked() {
                     let name = if name.ends_with(".exe") { name } else { format!("{name}.exe") };
@@ -949,7 +1042,7 @@ impl App {
             }
             for (k, (i, a)) in shown.iter().enumerate() {
                 let name = crate::text::friendly_app_name(a);
-                row(ui, if name.is_empty() { a } else { &name }, a, |ui| {
+                row_icon(ui, Icon::Window, if name.is_empty() { a } else { &name }, a, |ui| {
                     if secondary(ui, "Turn back on").clicked() {
                         remove = Some(*i);
                     }
@@ -968,27 +1061,23 @@ impl App {
         let p = pal();
         page_header(ui, "Model", "Suggestions come from a model running in Ollama on this PC. Nothing you type leaves it.");
 
-        section(ui, "Your models");
+        section(ui, "In use");
         group(ui, |ui| {
             let line = match self.ollama_up {
                 Some(false) => "Ollama isn't answering, so downloaded models can't be listed.",
-                _ if self.models.is_empty() => "No models downloaded yet. Get one below.",
-                _ => "Suggestions come from the model in use.",
+                _ if self.models.is_empty() => "No models downloaded yet. Pick one from the library below.",
+                _ => "Every suggestion comes from this model.",
             };
-            row(ui, "Model in use", line, |ui| {
+            row_icon(ui, Icon::Cube, "Model in use", line, |ui| {
                 if self.refreshing {
                     ui.add(egui::Spinner::new().size(18.0).color(p.accent));
-                } else if secondary(ui, "⟳ Refresh").on_hover_text("Look for models downloaded since this window opened").clicked() {
+                } else if icon_button(ui, Icon::Refresh, "Look for models downloaded since this window opened").clicked() {
                     self.refresh_now(ctx);
                 }
-                egui::ComboBox::from_id_salt("model")
-                    .width(200.0)
-                    .selected_text(self.cfg.model.clone())
-                    .show_ui(ui, |ui| {
-                        for (m, _) in self.models.clone() {
-                            ui.selectable_value(&mut self.cfg.model, m.clone(), m);
-                        }
-                    });
+                let names: Vec<String> = self.models.iter().map(|(m, _)| m.clone()).collect();
+                if let Some(i) = dropdown(ui, "model", &self.cfg.model.clone(), &names, 230.0) {
+                    self.cfg.model = names[i].clone();
+                }
             });
             let models = self.models.clone();
             for (name, size) in models {
@@ -996,11 +1085,11 @@ impl App {
                 let kind = if name.contains("base") { "Continues your writing" } else { "Chat model" };
                 let about = format!("{} · {}", human_size(size), kind);
                 let in_use = self.cfg.model == name || self.cfg.model == name.trim_end_matches(":latest");
-                row(ui, &name, &about, |ui| {
+                row_icon(ui, Icon::Cube, &name, &about, |ui| {
                     if in_use {
                         badge(ui, "In use", p.accent);
                     } else if self.confirm_remove.as_deref() == Some(name.as_str()) {
-                        if destructive(ui, "Remove").clicked() {
+                        if destructive(ui, "Delete").clicked() {
                             self.remove_model(&name, ctx);
                             self.confirm_remove = None;
                         }
@@ -1008,7 +1097,7 @@ impl App {
                             self.confirm_remove = None;
                         }
                     } else {
-                        if secondary(ui, "Remove…").on_hover_text("Delete it from this PC to free space").clicked() {
+                        if icon_button(ui, Icon::Trash, "Delete it from this PC to free space").clicked() {
                             self.confirm_remove = Some(name.clone());
                         }
                         if secondary(ui, "Use").clicked() {
@@ -1017,96 +1106,237 @@ impl App {
                     }
                 });
             }
-        });
-
-        section(ui, "Get a model");
-        panel(ui, |ui| {
-            ui.label(muted("Type any model from the Ollama library, like gemma3:1b, or a GGUF model from Hugging Face, like hf.co/user/model-GGUF. All free and open source."));
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                let edit = ui.add(
-                    egui::TextEdit::singleline(&mut self.new_model)
-                        .hint_text("gemma3:1b")
-                        .desired_width(300.0)
-                        .margin(egui::Margin::symmetric(8, 6)),
-                );
-                let name = self.new_model.trim().to_string();
-                let ready = !name.is_empty() && self.pulling.is_none() && self.ollama_up == Some(true);
-                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if ui.add_enabled_ui(ready, |ui| primary(ui, "Download")).inner.clicked() || (enter && ready) {
-                    self.start_pull(&name, ctx);
-                    self.new_model.clear();
-                }
-            });
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if ui.link("Browse Ollama models").clicked() {
-                    system::open_url("https://ollama.com/search");
-                }
-                ui.label(small_muted("·"));
-                if ui.link("Browse Hugging Face models").clicked() {
-                    system::open_url("https://huggingface.co/models?library=gguf&sort=trending");
-                }
-            });
-            if self.pulling.is_some() {
-                self.pull_progress(ui);
+            if self.pulling.is_some() || self.paused.is_some() {
+                divider(ui);
+                self.pull_progress(ui, ctx);
             }
         });
 
-        section(ui, "Recommended");
-        group(ui, |ui| {
-            for (k, (name, about)) in RECOMMENDED.iter().enumerate() {
-                row(ui, name, about, |ui| {
-                    if self.cfg.model == *name {
-                        badge(ui, "In use", p.accent);
-                    } else if self.model_installed(name) {
-                        if secondary(ui, "Use").clicked() {
-                            self.cfg.model = name.to_string();
-                        }
-                    } else if ui
-                        .add_enabled_ui(self.pulling.is_none() && self.ollama_up == Some(true), |ui| secondary(ui, "Download"))
-                        .inner
-                        .clicked()
-                    {
-                        self.start_pull(name, ctx);
-                        self.switch_after_pull = Some(name.to_string());
-                    }
-                });
-                if k + 1 < RECOMMENDED.len() {
-                    divider(ui);
-                }
-            }
-        });
+        section(ui, "Library");
+        self.library(ui, ctx);
 
         section(ui, "How it suggests");
         group(ui, |ui| {
-            row(ui, "Wait after typing", "How long you pause before a suggestion appears.", |ui| {
-                ui.add(egui::Slider::new(&mut self.cfg.debounce_ms, 80..=800).suffix(" ms"));
+            row_icon(ui, Icon::Clock, "Wait after typing", "How long you pause before a suggestion appears.", |ui| {
+                let mut v = self.cfg.debounce_ms as f32;
+                if slider(ui, &mut v, 80.0..=800.0, 10.0, &format!("{} ms", self.cfg.debounce_ms)) {
+                    self.cfg.debounce_ms = v as u32;
+                }
             });
             divider(ui);
-            row(ui, "Longest suggestion", "", |ui| {
-                ui.add(egui::Slider::new(&mut self.cfg.max_words, 1..=15).suffix(" words"));
+            row_icon(ui, Icon::Lines, "Longest suggestion", "", |ui| {
+                let mut v = self.cfg.max_words as f32;
+                let label = if self.cfg.max_words == 1 { "1 word".to_string() } else { format!("{} words", self.cfg.max_words) };
+                if slider(ui, &mut v, 1.0..=15.0, 1.0, &label) {
+                    self.cfg.max_words = v as usize;
+                }
             });
             divider(ui);
-            row(ui, "Creativity", "Low keeps suggestions safe and predictable.", |ui| {
-                ui.add(egui::Slider::new(&mut self.cfg.temperature, 0.0..=1.0).fixed_decimals(1));
+            row_icon(ui, Icon::Dial, "Creativity", "Low keeps suggestions safe and predictable.", |ui| {
+                let label = format!("{:.1}", self.cfg.temperature);
+                slider(ui, &mut self.cfg.temperature, 0.0..=1.0, 0.1, &label);
             });
             divider(ui);
-            switch_row(
-                ui,
-                "Use the app and window name",
-                "Helps suggestions fit an email, a chat or notes. Stays on this PC.",
-                &mut self.cfg.app_context,
-            );
+            row_icon(ui, Icon::Window, "Use the app and window name", "Helps suggestions fit an email, a chat or notes. Stays on this PC.", |ui| {
+                switch(ui, &mut self.cfg.app_context);
+            });
             divider(ui);
-            row(ui, "Ollama address", "", |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.cfg.ollama_url)
-                        .desired_width(220.0)
-                        .margin(egui::Margin::symmetric(8, 6)),
-                );
+            row_icon(ui, Icon::Globe, "Ollama address", "Where Ollama listens on this PC.", |ui| {
+                text_field(ui, egui::TextEdit::singleline(&mut self.cfg.ollama_url).desired_width(200.0));
             });
         });
+    }
+
+    /// The model library: Ghostwrite's picks from the Ollama library, or a
+    /// search of GGUF models on Hugging Face, in a list you can move through
+    /// with the arrow keys.
+    fn library(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let p = pal();
+        // Search bar and source switch.
+        let mut search_resp = None;
+        ui.horizontal(|ui| {
+            let seg_w = 248.0;
+            let w = ui.available_width() - seg_w - 12.0;
+            let hint = if self.lib_source == 0 { "Search Ghostwrite's picks" } else { "Search Hugging Face, like qwen or gemma" };
+            let r = search_field(ui, &mut self.lib_query, hint, w);
+            if r.changed() {
+                self.lib_changed = Some(Instant::now());
+                self.lib_sel = 0;
+            }
+            search_resp = Some(r);
+            ui.add_space(4.0);
+            if segmented(ui, "lib-source", &mut self.lib_source, &["Picks", "Hugging Face"]) {
+                self.lib_sel = 0;
+                self.lib_changed = Some(Instant::now() - Duration::from_secs(5));
+            }
+        });
+        ui.add_space(10.0);
+
+        // Hugging Face searches wait for a short pause in typing.
+        if self.lib_source == 1 {
+            let q = self.lib_query.trim().to_string();
+            let due = self.lib_changed.map(|t| t.elapsed() >= Duration::from_millis(400)).unwrap_or(true);
+            if self.hf_for.as_deref() != Some(q.as_str()) && due && !self.hf_busy {
+                self.hf_busy = true;
+                self.hf_for = Some(q.clone());
+                let tx = self.tx.clone();
+                let ctx2 = ctx.clone();
+                std::thread::spawn(move || {
+                    let res = crate::library::search_hf(&q);
+                    let _ = tx.send(Msg::Hf { query: q, res });
+                    ctx2.request_repaint();
+                });
+            } else if !due {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        }
+
+        // The items to list: (name to download, title, subtitle, tags, size or count).
+        let q = self.lib_query.trim().to_lowercase();
+        let mut items: Vec<(String, String, String, Vec<&'static str>, String)> = Vec::new();
+        let mut note: Option<String> = None;
+        if self.lib_source == 0 {
+            for pick in crate::library::PICKS.iter() {
+                let hay = format!("{} {} {}", pick.name, pick.maker, pick.about).to_lowercase();
+                if q.is_empty() || hay.contains(&q) {
+                    items.push((pick.name.into(), pick.name.into(), format!("{} · {}", pick.maker, pick.about), pick.tags.to_vec(), pick.size.into()));
+                }
+            }
+            // Any Ollama model name typed in the search can be downloaded too.
+            let typed = self.lib_query.trim();
+            let looks_like_name = !typed.is_empty() && !typed.contains(' ');
+            if looks_like_name && !crate::library::allowed(typed) {
+                note = Some("Meta's Llama models aren't offered in Ghostwrite.".into());
+            } else if looks_like_name && !items.iter().any(|i| i.0 == typed) {
+                items.push((typed.to_string(), typed.to_string(), "Download it by this name from the Ollama library.".into(), vec![], String::new()));
+            }
+            if items.is_empty() && note.is_none() {
+                note = Some("No picks match. Try Hugging Face for thousands more.".into());
+            }
+        } else {
+            match &self.hf {
+                _ if self.hf_busy && self.hf.is_none() => note = Some("Searching Hugging Face…".into()),
+                None => note = Some("Searching Hugging Face…".into()),
+                Some(Err(e)) => note = Some(format!("Couldn't search: {e}.")),
+                Some(Ok(list)) => {
+                    for m in list {
+                        let (author, short) = m.id.split_once('/').unwrap_or(("", m.id.as_str()));
+                        items.push((
+                            m.ollama_name(),
+                            short.to_string(),
+                            format!("{author} · {} downloads · {} likes", crate::library::short_count(m.downloads), crate::library::short_count(m.likes)),
+                            vec![],
+                            "GGUF".into(),
+                        ));
+                    }
+                    if items.is_empty() {
+                        note = Some("Nothing found. Try a shorter name.".into());
+                    }
+                }
+            }
+        }
+
+        // Arrow keys move through the list while the search box has focus;
+        // Enter downloads or switches to the selected model.
+        let mut enter = false;
+        if search_resp.map(|r| r.has_focus()).unwrap_or(false) && !items.is_empty() {
+            ui.input_mut(|i| {
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                    self.lib_sel = (self.lib_sel + 1).min(items.len() - 1);
+                }
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                    self.lib_sel = self.lib_sel.saturating_sub(1);
+                }
+                if i.key_pressed(egui::Key::Enter) {
+                    enter = true;
+                }
+            });
+        }
+        self.lib_sel = self.lib_sel.min(items.len().saturating_sub(1));
+
+        let can_pull = !self.downloading() && self.ollama_up == Some(true);
+        let mut pull: Option<String> = None;
+        let mut use_model: Option<String> = None;
+        group(ui, |ui| {
+            if let Some(n) = &note {
+                row(ui, n, "", |_| {});
+            }
+            for (k, (name, title, sub, tags, size)) in items.iter().enumerate() {
+                if k > 0 {
+                    divider(ui);
+                }
+                let installed = self.model_installed(name);
+                let in_use = self.cfg.model == *name;
+                let this_pulling = self.pulling.as_ref().map(|x| &x.0 == name && !x.2.starts_with("Failed")).unwrap_or(false);
+                let top = ui.cursor().top();
+                let left = ui.cursor().left();
+                let w = ui.available_width();
+                let slot = ui.painter().add(egui::Shape::Noop);
+                row_icon(ui, if self.lib_source == 0 { Icon::Cube } else { Icon::Sparkle }, title, sub, |ui| {
+                    if in_use {
+                        badge(ui, "In use", p.accent);
+                    } else if installed {
+                        if secondary(ui, "Use").clicked() {
+                            use_model = Some(name.clone());
+                        }
+                    } else if this_pulling {
+                        let d = self.pulling.as_ref().map(|x| x.1).unwrap_or(0.0);
+                        ui.label(small_muted(format!("{:.0}%", d * 100.0)));
+                    } else if ui.add_enabled_ui(can_pull, |ui| secondary(ui, "Download")).inner.clicked() {
+                        pull = Some(name.clone());
+                    }
+                    ui.label(small_muted(size.clone()));
+                    for t in tags.iter().rev() {
+                        let col = match *t {
+                            "Recommended" => p.accent,
+                            "Heavy" => p.warn,
+                            _ => p.ok,
+                        };
+                        tag(ui, t, col);
+                    }
+                });
+                let rect = egui::Rect::from_min_max(egui::pos2(left, top), egui::pos2(left + w, ui.cursor().top()));
+                let resp = ui.interact(rect, ui.id().with(("lib-row", k)), egui::Sense::hover());
+                if resp.hovered() {
+                    self.lib_sel = k;
+                }
+                if k == self.lib_sel {
+                    // A neutral highlight, as in Raycast, instead of a blue block.
+                    let tint = if dark() { Color32::from_white_alpha(12) } else { Color32::from_black_alpha(9) };
+                    ui.painter().set(slot, egui::Shape::rect_filled(rect.expand2(egui::vec2(10.0, -2.0)), 10.0, tint));
+                }
+                if enter && k == self.lib_sel {
+                    if installed && !in_use {
+                        use_model = Some(name.clone());
+                    } else if !installed && can_pull {
+                        pull = Some(name.clone());
+                    }
+                }
+            }
+        });
+        if !items.is_empty() {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.add_space(6.0);
+                keycap(ui, "↑");
+                keycap(ui, "↓");
+                ui.label(small_muted("to move"));
+                ui.add_space(8.0);
+                keycap(ui, "Enter");
+                ui.label(small_muted("to download or use"));
+                if self.ollama_up == Some(false) {
+                    ui.add_space(8.0);
+                    ui.label(small_muted("· Open Ollama to download models"));
+                }
+            });
+        }
+        if let Some(m) = use_model {
+            self.cfg.model = m;
+        }
+        if let Some(m) = pull {
+            self.start_pull(&m, ctx);
+            self.switch_after_pull = Some(m);
+        }
     }
 
     fn shortcuts(&mut self, ui: &mut egui::Ui) {
@@ -1133,6 +1363,11 @@ impl App {
         });
         ui.add_space(8.0);
         ui.label(small_muted("` is the key above Tab, left of 1. Changing these keys is planned for a later version."));
+
+        section(ui, "Look");
+        group(ui, |ui| {
+            switch_row_icon(ui, Icon::Keyboard, "Show the Tab key", "A small \"tab\" key after each suggestion, as a reminder of how to take it.", &mut self.cfg.key_hint);
+        });
     }
 
     fn about(&mut self, ui: &mut egui::Ui) {
@@ -1143,7 +1378,7 @@ impl App {
                 "dark" => 2,
                 _ => 0,
             };
-            row(ui, "Appearance", "Follow Windows, or always light or dark.", |ui| {
+            row_icon(ui, Icon::Moon, "Appearance", "Follow Windows, or always light or dark.", |ui| {
                 if segmented(ui, "appearance", &mut pick, &["System", "Light", "Dark"]) {
                     self.cfg.appearance = ["system", "light", "dark"][pick].to_string();
                     crate::ui_kit::set_appearance(ui.ctx(), &self.cfg.appearance);
@@ -1151,25 +1386,28 @@ impl App {
             });
             divider(ui);
             let mut auto = self.autostart;
-            if switch_row(ui, "Start with Windows", "Open Ghostwrite in the background when you sign in.", &mut auto) {
+            let mut flipped = false;
+            row_icon(ui, Icon::Power, "Start with Windows", "Open Ghostwrite in the background when you sign in.", |ui| flipped = switch(ui, &mut auto).changed());
+            if flipped {
                 system::set_autostart(auto);
                 self.autostart = system::autostart_enabled();
             }
             divider(ui);
-            switch_row(
+            row_icon(
                 ui,
+                Icon::Check,
                 "Fix typos as you type",
                 "When you finish a word with a space, full stop or comma, a clear typo is corrected. Press Backspace straight after to put your word back.",
-                &mut self.cfg.autocorrect,
+                |ui| {
+                    switch(ui, &mut self.cfg.autocorrect);
+                },
             );
             divider(ui);
-            row(ui, "Welcome tour", "The short introduction you saw on the first day.", |ui| {
-                if secondary(ui, "Show again").clicked() {
-                    self.welcome = Some(0);
-                    self.welcome_since = Instant::now();
-                    self.welcome_dir = 1.0;
-                }
-            });
+            if nav_row(ui, Icon::Info, "Welcome tour", "The short introduction from your first day.").clicked() {
+                self.welcome = Some(0);
+                self.welcome_since = Instant::now();
+                self.welcome_dir = 1.0;
+            }
         });
 
         section(ui, "Updates");
@@ -1187,7 +1425,7 @@ impl App {
             };
             let mut check = false;
             let mut install = None;
-            row(ui, &title, &line, |ui| match &self.update {
+            row_icon(ui, Icon::Download, &title, &line, |ui| match &self.update {
                 UpdateState::Idle | UpdateState::Failed(_) => {
                     if secondary(ui, "Check for updates").clicked() {
                         check = true;
@@ -1222,13 +1460,13 @@ impl App {
 
         section(ui, "Help");
         group(ui, |ui| {
-            row(ui, "Log file", "Says why a suggestion did or didn't appear. It never records what you type.", |ui| {
+            row_icon(ui, Icon::Lines, "Log file", "Says why a suggestion did or didn't appear. It never records what you type.", |ui| {
                 if secondary(ui, "Open").clicked() {
                     system::open_in_notepad(&config::log_path());
                 }
             });
             divider(ui);
-            row(ui, "Settings file", "Everything on these pages, as a file you can edit.", |ui| {
+            row_icon(ui, Icon::Sliders, "Settings file", "Everything on these pages, as a file you can edit.", |ui| {
                 if secondary(ui, "Open").clicked() {
                     system::open_in_notepad(&config::config_path());
                 }
@@ -1276,9 +1514,9 @@ impl App {
                 match &self.install_state {
                     InstallState::Ready | InstallState::Failed(_) => {
                         group(ui, |ui| {
-                            switch_row(ui, "Desktop icon", "Add Ghostwrite to your desktop.", &mut self.want_desktop_icon);
+                            switch_row_icon(ui, Icon::Home, "Desktop icon", "Add Ghostwrite to your desktop.", &mut self.want_desktop_icon);
                             divider(ui);
-                            switch_row(ui, "Start with Windows", "Run quietly in the tray when you sign in.", &mut self.want_autostart);
+                            switch_row_icon(ui, Icon::Power, "Start with Windows", "Run quietly in the tray when you sign in.", &mut self.want_autostart);
                         });
                         ui.add_space(10.0);
                         let note = if updating {
@@ -1421,7 +1659,7 @@ impl App {
                 let top = ui.cursor().top();
                 let y = ctx.animate_value_with_time(egui::Id::new("nav-highlight"), top + idx * 36.0, 0.18);
                 let hl = egui::Rect::from_min_size(egui::pos2(ui.cursor().left(), y), egui::vec2(ui.available_width(), 34.0));
-                ui.painter().rect_filled(hl, 8.0, p.accent);
+                ui.painter().rect_filled(hl, 8.0, crate::ui_kit::selection_fill());
                 for (pg, icon, label) in [
                     (Page::Home, Icon::Home, "Home"),
                     (Page::You, Icon::Person, "You"),
@@ -1444,13 +1682,41 @@ impl App {
                 });
             });
 
+        // A slim bar along the bottom, as in Raycast: where things stand on the
+        // left, the keys that matter on the right.
+        egui::TopBottomPanel::bottom("footer")
+            .exact_height(40.0)
+            .frame(egui::Frame::default().fill(p.sidebar).stroke(egui::Stroke::new(0.8_f32, p.hairline)).inner_margin(egui::Margin::symmetric(18, 0)))
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    let (state, _, col) = self.status_text();
+                    let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 4.0, col);
+                    ui.label(RichText::new(state).size(13.0).color(p.text));
+                    ui.label(small_muted(format!("·  {}", self.cfg.model)));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(small_muted("Take it all"));
+                        keycap(ui, "`");
+                        ui.add_space(10.0);
+                        ui.label(small_muted("Take a word"));
+                        keycap(ui, "Tab");
+                    });
+                });
+            });
+
         egui::CentralPanel::default()
-            .frame(egui::Frame::default().fill(Color32::TRANSPARENT).inner_margin(egui::Margin { left: 36, right: 20, top: 18, bottom: 0 }))
+            .frame(egui::Frame::default().fill(Color32::TRANSPARENT).inner_margin(egui::Margin { left: 28, right: 12, top: 18, bottom: 0 }))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    // A comfortable reading width, with room for the scroll bar.
-                    let w = (ui.available_width() - 16.0).min(720.0);
-                    ui.set_max_width(w);
+                    // A comfortable reading width, centred in a wide window,
+                    // with room for the scroll bar.
+                    let avail = ui.available_width() - 16.0;
+                    let w = avail.min(880.0);
+                    let pad = ((avail - w) / 2.0).max(0.0);
+                    ui.horizontal_top(|ui| {
+                    ui.add_space(pad);
+                    ui.vertical(|ui| {
+                    ui.set_width(w);
                     // A new page fades in and settles up into place.
                     let t = (self.page_since.elapsed().as_secs_f32() / 0.22).min(1.0);
                     let ease = 1.0 - (1.0 - t).powi(3);
@@ -1467,6 +1733,8 @@ impl App {
                         Page::About => self.about(ui),
                     }
                     ui.add_space(24.0);
+                    });
+                    });
                 });
             });
 
@@ -1601,9 +1869,9 @@ impl App {
         ui.add(egui::Label::new(muted("As you type, Ghostwrite suggests how your sentence might go, in grey, right where you're writing. It works in almost any app.").size(16.0)).wrap());
         ui.add_space(22.0);
         group(ui, |ui| {
-            row(ui, "Private by design", "The AI runs on this PC. What you type is never sent anywhere.", |_| {});
+            row_icon(ui, Icon::Lock, "Private by design", "The AI runs on this PC. What you type is never sent anywhere.", |_| {});
             divider(ui);
-            row(ui, "Yours to steer", "Take a suggestion with one key, or keep typing to ignore it.", |_| {});
+            row_icon(ui, Icon::Keyboard, "Yours to steer", "Take a suggestion with one key, or keep typing to ignore it.", |_| {});
         });
     }
 
@@ -1657,7 +1925,7 @@ impl App {
                 Some(true) => ("Running on this PC.", true),
                 Some(false) => ("Not found. Install it, open it, then check again.", false),
             };
-            row(ui, "1. Ollama", ollama_sub, |ui| {
+            row_icon(ui, Icon::Chip, "Ollama", ollama_sub, |ui| {
                 if ollama_ok {
                     welcome_check(ui);
                 } else if self.ollama_up == Some(false) {
@@ -1679,7 +1947,7 @@ impl App {
             } else {
                 format!("{model} isn't downloaded yet.")
             };
-            row(ui, "2. The writing model", &sub, |ui| {
+            row_icon(ui, Icon::Cube, "The writing model", &sub, |ui| {
                 if have {
                     welcome_check(ui);
                 } else if !pulling {
@@ -1691,8 +1959,8 @@ impl App {
                 }
             });
         });
-        if pulling {
-            self.pull_progress(ui);
+        if pulling || self.paused.as_ref().map(|(m, _)| m == &model).unwrap_or(false) {
+            self.pull_progress(ui, ctx);
         }
         ui.add_space(12.0);
         if ready {
@@ -1709,9 +1977,9 @@ impl App {
         ui.add(egui::Label::new(muted("A few choices. You can change any of them later.").size(15.5)).wrap());
         ui.add_space(20.0);
         group(ui, |ui| {
-            switch_row(ui, "Fix typos as I type", "A clear typo is corrected when you finish the word. Backspace puts it back.", &mut self.cfg.autocorrect);
+            switch_row_icon(ui, Icon::Check, "Fix typos as I type", "A clear typo is corrected when you finish the word. Backspace puts it back.", &mut self.cfg.autocorrect);
             divider(ui);
-            switch_row(ui, "Learn how I write", "Learns from sentences you finish, kept encrypted on this PC.", &mut self.cfg.learning);
+            switch_row_icon(ui, Icon::Sparkle, "Learn how I write", "Learns from sentences you finish, kept encrypted on this PC.", &mut self.cfg.learning);
         });
         ui.add_space(16.0);
         panel(ui, |ui| ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
@@ -1719,12 +1987,12 @@ impl App {
             ui.add_space(2.0);
             ui.add(egui::Label::new(small_muted("Optional. A sentence or two that every suggestion takes into account.")).wrap());
             ui.add_space(8.0);
-            ui.add(
+            text_field(
+                ui,
                 egui::TextEdit::multiline(&mut self.cfg.about_you)
                     .hint_text("I'm a designer. I write short, friendly messages and use British spelling.")
                     .desired_rows(3)
                     .desired_width(f32::INFINITY)
-                    .margin(egui::Margin::same(10))
                     .char_limit(400),
             );
         }));
@@ -1749,7 +2017,7 @@ impl App {
         }
         ui.add_space(18.0);
         group(ui, |ui| {
-            row(ui, "Find Ghostwrite later", "It runs quietly in the tray near the clock. Open it from there or the Start menu.", |_| {});
+            row_icon(ui, Icon::Info, "Find Ghostwrite later", "It runs quietly in the tray near the clock. Open it from there or the Start menu.", |_| {});
         });
     }
 }

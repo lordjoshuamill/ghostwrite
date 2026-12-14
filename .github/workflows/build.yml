@@ -60,6 +60,15 @@ jobs:
           if ($p.ExitCode -ne 0) { throw "the update self-test failed with code $($p.ExitCode)" }
           Write-Host "Updater works"
 
+      - name: Check the model library can search Hugging Face
+        shell: pwsh
+        run: |
+          $exe = "target/x86_64-pc-windows-msvc/release/ghostwrite.exe"
+          $p = Start-Process $exe -ArgumentList "--library-selftest" -PassThru -Wait
+          Get-Content (Join-Path $env:APPDATA "Ghostwrite\ghostwrite.log") -ErrorAction SilentlyContinue | Select-Object -Last 2
+          if ($p.ExitCode -ne 0) { throw "the library self-test failed with code $($p.ExitCode)" }
+          Write-Host "Library search works"
+
       # Package even when only the window test failed, so the build can still be tried on a real PC.
       - name: Package
         if: ${{ !cancelled() && steps.window.outcome != 'skipped' }}
