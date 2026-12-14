@@ -96,40 +96,34 @@ pub fn stop_background() {
     std::thread::sleep(std::time::Duration::from_millis(400));
 }
 
-/// Ends every other process running from the installed exe, such as an open
-/// app window, so the file can be replaced. Returns how many were ended.
-fn stop_installed_copies() -> usize {
+/// Process ids of other running Ghostwrite copies whose exe is one of `paths`.
+fn copies_running_from(paths: &[PathBuf]) -> Vec<u32> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
     };
     use windows::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject, PROCESS_NAME_WIN32,
-        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, PROCESS_SYNCHRONIZE,
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     };
-    let target = installed_exe().to_string_lossy().to_lowercase();
+    let targets: Vec<String> = paths.iter().map(|p| p.to_string_lossy().to_lowercase()).collect();
     let me = std::process::id();
-    let mut ended = 0;
+    let mut found = Vec::new();
     unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return 0 };
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return found };
         let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
         let mut more = Process32FirstW(snap, &mut e).is_ok();
         while more {
             let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
             let name = String::from_utf16_lossy(&e.szExeFile[..len]).to_lowercase();
             if e.th32ProcessID != me && name == "ghostwrite.exe" {
-                if let Ok(h) = OpenProcess(
-                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
-                    false,
-                    e.th32ProcessID,
-                ) {
+                if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, e.th32ProcessID) {
                     let mut buf = [0u16; 1024];
                     let mut n = buf.len() as u32;
-                    let same = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut n).is_ok()
-                        && String::from_utf16_lossy(&buf[..n as usize]).to_lowercase() == target;
-                    if same && TerminateProcess(h, 0).is_ok() {
-                        let _ = WaitForSingleObject(h, 3000);
-                        ended += 1;
+                    if QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut n).is_ok() {
+                        let path = String::from_utf16_lossy(&buf[..n as usize]).to_lowercase();
+                        if targets.contains(&path) {
+                            found.push(e.th32ProcessID);
+                        }
                     }
                     let _ = CloseHandle(h);
                 }
@@ -138,7 +132,62 @@ fn stop_installed_copies() -> usize {
         }
         let _ = CloseHandle(snap);
     }
-    ended
+    found
+}
+
+fn terminate(pid: u32) -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE};
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid) else { return false };
+        let ok = TerminateProcess(h, 0).is_ok();
+        if ok {
+            let _ = WaitForSingleObject(h, 3000);
+        }
+        let _ = CloseHandle(h);
+        ok
+    }
+}
+
+/// Ends every other process running from the installed exe, such as an open
+/// app window, so the file can be replaced. Returns how many were ended.
+fn stop_installed_copies() -> usize {
+    copies_running_from(&[installed_exe()]).into_iter().filter(|&pid| terminate(pid)).count()
+}
+
+/// Closes every other Ghostwrite (app windows and background copies, from this
+/// exe or the installed one): asks their windows to close, then ends any that
+/// are still running after two seconds. Used by Quit in the tray.
+pub fn close_other_copies() {
+    let mut paths = vec![installed_exe()];
+    if let Ok(me) = std::env::current_exe() {
+        paths.push(me);
+    }
+    let pids = copies_running_from(&paths);
+    if pids.is_empty() {
+        return;
+    }
+    unsafe extern "system" fn close_if_owned(hwnd: windows::Win32::Foundation::HWND, lparam: LPARAM) -> windows::Win32::Foundation::BOOL {
+        let pids = &*(lparam.0 as *const Vec<u32>);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pids.contains(&pid) {
+            let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+        true.into()
+    }
+    unsafe {
+        let _ = EnumWindows(Some(close_if_owned), LPARAM(&pids as *const Vec<u32> as isize));
+    }
+    for _ in 0..20 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if copies_running_from(&paths).is_empty() {
+            return;
+        }
+    }
+    for pid in copies_running_from(&paths) {
+        terminate(pid);
+    }
 }
 
 /// Where a running exe is moved so the new one can take its place.

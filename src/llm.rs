@@ -24,6 +24,14 @@ impl Llm {
     /// Loads the model into memory so the first real suggestion is fast.
     /// Loading can take a while on a PC without a graphics card, and Ollama
     /// may still be starting at sign-in, so this waits patiently.
+    /// Asks Ollama to drop the model from memory now, instead of keeping it
+    /// loaded for hours. Used when Ghostwrite quits.
+    pub fn unload(&self) {
+        let url = format!("{}/api/generate", self.cfg.ollama_url.trim_end_matches('/'));
+        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(2)).build();
+        let _ = agent.post(&url).send_json(json!({ "model": self.cfg.model, "keep_alive": 0 }));
+    }
+
     pub fn warm_up(&self) {
         let url = format!("{}/api/generate", self.cfg.ollama_url.trim_end_matches('/'));
         let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(300)).build();
