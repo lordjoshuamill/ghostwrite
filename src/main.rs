@@ -38,6 +38,7 @@ const TIMER_WATCH: usize = 2;
 const MENU_TOGGLE: usize = 100;
 const MENU_CONFIG: usize = 101;
 const MENU_QUIT: usize = 102;
+const MENU_LOG: usize = 103;
 
 /// Tag on our own injected keystrokes so the hook can tell them apart.
 const INJECT_TAG: usize = 0x4757_5254; // "GWRT"
@@ -116,10 +117,13 @@ fn main() {
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
 
         add_tray(hwnd);
+        config::log("tray icon added, keyboard and mouse hooks starting");
 
         let kb = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_hook), hinst, 0).expect("keyboard hook");
         let ms = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), hinst, 0).expect("mouse hook");
         SetTimer(hwnd, TIMER_WATCH, 150, None);
+        config::log("running");
+        notify(hwnd, "Ghostwrite is running", "Type in any app and pause. Tab takes the next word.");
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -157,14 +161,21 @@ fn worker(cfg: config::Config, rx: std::sync::mpsc::Receiver<u64>) {
         if gen != GENERATION.load(Ordering::SeqCst) || !ENABLED.load(Ordering::SeqCst) {
             continue;
         }
+        let started = std::time::Instant::now();
         let info = match reader.read(cfg.context_chars) {
             Ok(i) => i,
-            Err(_) => continue,
+            Err(why) => {
+                config::log(&format!("no suggestion: {why}"));
+                continue;
+            }
         };
         if cfg.excluded_apps.iter().any(|a| a.eq_ignore_ascii_case(&info.process)) {
+            config::log(&format!("no suggestion: {} is on the excluded list", info.process));
             continue;
         }
-        if info.before.trim().chars().count() < cfg.min_context_chars {
+        let chars = info.before.trim().chars().count();
+        if chars < cfg.min_context_chars {
+            config::log(&format!("no suggestion: only {chars} characters in the field so far ({})", info.process));
             continue;
         }
 
@@ -172,7 +183,10 @@ fn worker(cfg: config::Config, rx: std::sync::mpsc::Receiver<u64>) {
         let sugg = match reused {
             Some(s) => s,
             None => {
-                let Some(s) = llm.complete(&info.before) else { continue };
+                let Some(s) = llm.complete(&info.before) else {
+                    config::log(&format!("no suggestion: the model returned nothing ({})", info.process));
+                    continue;
+                };
                 last_ctx = info.before.clone();
                 last_sugg = s.clone();
                 s
@@ -188,6 +202,15 @@ fn worker(cfg: config::Config, rx: std::sync::mpsc::Receiver<u64>) {
             st.caret_at_show = uia::system_caret();
             st.fg_at_show = unsafe { GetForegroundWindow().0 as isize };
         }
+        let place = match info.anchor {
+            uia::Anchor::Caret(_) => "at the caret",
+            uia::Anchor::Below(_) => "under the field (caret not found)",
+        };
+        config::log(&format!(
+            "suggestion ready in {} ms, shown {place} ({})",
+            started.elapsed().as_millis(),
+            info.process
+        ));
         post(WM_APP_SHOW, gen as usize);
     }
 }
@@ -544,6 +567,18 @@ unsafe fn add_tray(hwnd: HWND) {
     let _ = Shell_NotifyIconW(NIM_ADD, &nid);
 }
 
+/// Shows a Windows notification from the tray icon.
+unsafe fn notify(hwnd: HWND, title: &str, body: &str) {
+    let mut nid = tray_data(hwnd);
+    nid.uFlags = NIF_INFO;
+    let t: Vec<u16> = title.encode_utf16().take(63).collect();
+    let b: Vec<u16> = body.encode_utf16().take(255).collect();
+    nid.szInfoTitle[..t.len()].copy_from_slice(&t);
+    nid.szInfo[..b.len()].copy_from_slice(&b);
+    nid.dwInfoFlags = NIIF_INFO;
+    let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
 unsafe fn remove_tray(hwnd: HWND) {
     let nid = tray_data(hwnd);
     let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
@@ -555,6 +590,7 @@ unsafe fn tray_menu(hwnd: HWND) {
     let flags = if on { MF_STRING | MF_CHECKED } else { MF_STRING };
     let _ = AppendMenuW(menu, flags, MENU_TOGGLE, w!("Suggestions on"));
     let _ = AppendMenuW(menu, MF_STRING, MENU_CONFIG, w!("Open settings file"));
+    let _ = AppendMenuW(menu, MF_STRING, MENU_LOG, w!("Open log file"));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit"));
     let mut pt = POINT::default();
@@ -567,8 +603,8 @@ unsafe fn tray_menu(hwnd: HWND) {
             ENABLED.store(!on, Ordering::SeqCst);
             hide();
         }
-        MENU_CONFIG => {
-            let path = config::config_path();
+        MENU_CONFIG | MENU_LOG => {
+            let path = if cmd.0 as usize == MENU_LOG { config::log_path() } else { config::config_path() };
             let mut p: Vec<u16> = path.to_string_lossy().encode_utf16().collect();
             p.push(0);
             ShellExecuteW(None, w!("open"), w!("notepad.exe"), PCWSTR(p.as_ptr()), None, SW_SHOWNORMAL);

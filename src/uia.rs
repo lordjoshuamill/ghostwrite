@@ -34,8 +34,19 @@ pub struct FieldInfo {
 
 pub enum Skip {
     NoFocus,
-    NotEditable,
     Password,
+    /// Why the focused element was not treated as a text field (no typed text in here).
+    NotEditable(String),
+}
+
+impl std::fmt::Display for Skip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Skip::NoFocus => write!(f, "no focused element"),
+            Skip::Password => write!(f, "password field"),
+            Skip::NotEditable(why) => write!(f, "{why}"),
+        }
+    }
 }
 
 pub struct Reader {
@@ -58,6 +69,10 @@ impl Reader {
                 return Err(Skip::Password);
             }
             let ctype = el.CurrentControlType().unwrap_or_default();
+            let pid = el.CurrentProcessId().unwrap_or(0) as u32;
+            let process = process_name(pid);
+            let what = format!("control type {} in {}", ctype.0, if process.is_empty() { "?" } else { &process });
+
             let value: Option<IUIAutomationValuePattern> =
                 el.GetCurrentPatternAs(UIA_ValuePatternId).ok();
             let read_only = value
@@ -66,21 +81,28 @@ impl Reader {
                 .map(|b| b.as_bool())
                 .unwrap_or(false);
             if read_only {
-                return Err(Skip::NotEditable);
+                return Err(Skip::NotEditable(format!("read-only {what}")));
             }
+
+            // A text range at the caret (TextPattern2), else the selection (TextPattern).
+            let (caret_range, caret_active) = match caret_range(&el) {
+                Some((r, a)) => (Some(r), a),
+                None => (None, false),
+            };
             let has_sys_caret = system_caret().is_some();
+            // Edit boxes always count. Rich editors (Windows 11 Notepad, Word, browsers'
+            // rich text areas) often report Document or Custom: they count when they
+            // say their caret is live, or Windows shows a text caret.
             let editable = ctype == UIA_EditControlTypeId
+                || caret_active
                 || (ctype == UIA_DocumentControlTypeId && (value.is_some() || has_sys_caret));
             if !editable {
-                return Err(Skip::NotEditable);
+                return Err(Skip::NotEditable(format!(
+                    "not a text field: {what}, text range {}, caret active {caret_active}, system caret {has_sys_caret}",
+                    caret_range.is_some()
+                )));
             }
 
-            let pid = el.CurrentProcessId().unwrap_or(0) as u32;
-            let process = process_name(pid);
-
-            // Best source: a text range at the caret (TextPattern2), then the
-            // selection (TextPattern), then the whole value (ValuePattern).
-            let caret_range = caret_range(&el);
             let before = match &caret_range {
                 Some(r) => text_before(r, max_chars),
                 None => None,
@@ -89,7 +111,7 @@ impl Reader {
                 let v = value.as_ref()?.CurrentValue().ok()?.to_string();
                 Some(last_chars(&v, max_chars as usize))
             })
-            .ok_or(Skip::NotEditable)?;
+            .ok_or_else(|| Skip::NotEditable(format!("could not read text from {what}")))?;
 
             let anchor = if let Some(r) = system_caret() {
                 Anchor::Caret(r)
@@ -105,11 +127,12 @@ impl Reader {
     }
 }
 
-unsafe fn caret_range(el: &IUIAutomationElement) -> Option<IUIAutomationTextRange> {
+/// Returns the caret range and whether the app says the caret is live there.
+unsafe fn caret_range(el: &IUIAutomationElement) -> Option<(IUIAutomationTextRange, bool)> {
     if let Ok(tp2) = el.GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id) {
         let mut active = BOOL(0);
         if let Ok(r) = tp2.GetCaretRange(&mut active) {
-            return Some(r);
+            return Some((r, active.as_bool()));
         }
     }
     let tp = el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).ok()?;
@@ -120,7 +143,7 @@ unsafe fn caret_range(el: &IUIAutomationElement) -> Option<IUIAutomationTextRang
     let r = sel.GetElement(0).ok()?;
     // Collapse the selection to its end, where typing continues.
     let _ = r.MoveEndpointByRange(TextPatternRangeEndpoint_Start, &r, TextPatternRangeEndpoint_End);
-    Some(r)
+    Some((r, false))
 }
 
 unsafe fn text_before(caret: &IUIAutomationTextRange, max_chars: i32) -> Option<String> {

@@ -83,10 +83,25 @@ pub fn load() -> Config {
     }
 }
 
-/// Appends a line to %APPDATA%\Ghostwrite\ghostwrite.log (never logs typed text).
+pub fn log_path() -> PathBuf {
+    config_path().with_file_name("ghostwrite.log")
+}
+
+/// Appends a timestamped line to %APPDATA%\Ghostwrite\ghostwrite.log.
+/// Only says what happened and why; never logs typed text.
 pub fn log(msg: &str) {
     use std::io::Write;
-    let path = config_path().with_file_name("ghostwrite.log");
+    let path = log_path();
+    // Keep the file small: start over past 1 MB.
+    if std::fs::metadata(&path).map(|m| m.len() > 1_000_000).unwrap_or(false) {
+        let _ = std::fs::remove_file(&path);
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (h, m, s) = ((secs / 3600) % 24, (secs / 60) % 60, secs % 60);
+    let msg = format!("{h:02}:{m:02}:{s:02} UTC  {msg}");
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "{msg}");
     }

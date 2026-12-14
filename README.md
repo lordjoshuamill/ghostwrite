@@ -113,6 +113,14 @@ Windows SmartScreen may warn because the exe is unsigned: choose "More info" the
 
 Settings: tray icon, "Open settings file". Restart Ghostwrite after editing. File: `%APPDATA%\Ghostwrite\config.json`. Errors are logged to `ghostwrite.log` in the same folder (typed text is never logged).
 
+### If no suggestions appear
+
+1. Check the tray (click ^ near the clock) for the Ghostwrite icon. If it's missing, run `%LOCALAPPDATA%\Ghostwrite\ghostwrite.exe`.
+2. Right-click the icon and choose **Open log file**. Each pause in typing adds a line that says why a suggestion did or didn't appear (it never records what you typed). Common lines:
+   - "did not answer ... Is Ollama running": open Ollama from the Start menu, or run `ollama pull qwen2.5:1.5b`
+   - "not a text field: control type ...": that app doesn't expose its text to Windows; send the line so support can be added
+   - "on the excluded list": remove the app from `excluded_apps` in settings
+
 ### Build from source
 
 On Windows (with Rust installed from rustup.rs):

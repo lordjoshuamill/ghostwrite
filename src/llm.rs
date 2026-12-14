@@ -20,7 +20,13 @@ impl Llm {
 
     /// Loads the model into memory so the first real suggestion is fast.
     pub fn warm_up(&self) {
-        let _ = self.generate("Hello");
+        match self.generate("Hello") {
+            Some(_) => crate::config::log(&format!("model {} is loaded and answering", self.cfg.model)),
+            None => crate::config::log(&format!(
+                "model {} did not answer at {}. Is Ollama running, and was the model pulled?",
+                self.cfg.model, self.cfg.ollama_url
+            )),
+        }
     }
 
     pub fn complete(&self, before_caret: &str) -> Option<String> {
