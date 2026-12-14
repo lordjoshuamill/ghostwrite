@@ -32,6 +32,9 @@ enum Page {
 
 enum Msg {
     Status { ollama_up: bool, models: Vec<String> },
+    UpdateChecked(Result<Option<crate::update::Release>, String>),
+    UpdateProgress(f32),
+    UpdateDownloaded(Result<std::path::PathBuf, String>),
     Pull { model: String, done: f32, status: String, finished: bool },
     Suggestion { for_text: String, text: Option<String> },
 }
@@ -40,6 +43,16 @@ enum Msg {
 pub enum Mode {
     Settings,
     Installer,
+}
+
+enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(crate::update::Release),
+    Downloading(f32),
+    Installing,
+    Failed(String),
 }
 
 enum InstallState {
@@ -161,6 +174,10 @@ struct App {
     confirm_forget: bool,
     web_apps: bool,
     web_apps_changed: bool,
+    update: UpdateState,
+    /// The check started on its own when the window opened (stays quiet if it fails).
+    update_auto: bool,
+    update_started: bool,
 }
 
 impl App {
@@ -216,6 +233,9 @@ impl App {
             confirm_forget: false,
             web_apps: system::web_apps_enabled(),
             web_apps_changed: false,
+            update: UpdateState::Idle,
+            update_auto: false,
+            update_started: false,
         };
         app
     }
@@ -310,9 +330,57 @@ impl App {
         });
     }
 
+    fn check_for_update(&mut self, ctx: &egui::Context, auto: bool) {
+        self.update = UpdateState::Checking;
+        self.update_auto = auto;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::UpdateChecked(crate::update::check()));
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_update(&mut self, rel: crate::update::Release, ctx: &egui::Context) {
+        self.update = UpdateState::Downloading(0.0);
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let mut last = 0.0f32;
+            let res = crate::update::download(&rel, |p| {
+                if p - last >= 0.01 || p >= 1.0 {
+                    last = p;
+                    let _ = tx.send(Msg::UpdateProgress(p));
+                    ctx.request_repaint();
+                }
+            });
+            let _ = tx.send(Msg::UpdateDownloaded(res));
+            ctx.request_repaint();
+        });
+    }
+
     fn handle_messages(&mut self) {
         while let Ok(m) = self.rx.try_recv() {
             match m {
+                Msg::UpdateChecked(res) => {
+                    self.update = match res {
+                        Ok(Some(rel)) => UpdateState::Available(rel),
+                        Ok(None) => UpdateState::UpToDate,
+                        Err(_) if self.update_auto => UpdateState::Idle,
+                        Err(e) => UpdateState::Failed(format!("Couldn't check: {e}.")),
+                    };
+                }
+                Msg::UpdateProgress(p) => {
+                    if let UpdateState::Downloading(_) = self.update {
+                        self.update = UpdateState::Downloading(p);
+                    }
+                }
+                Msg::UpdateDownloaded(res) => {
+                    self.update = match res.and_then(|path| crate::update::install(&path)) {
+                        Ok(()) => UpdateState::Installing,
+                        Err(e) => UpdateState::Failed(format!("Couldn't update: {e}.")),
+                    };
+                }
                 Msg::Status { ollama_up, models } => {
                     self.ollama_up = Some(ollama_up);
                     self.models = models;
@@ -370,6 +438,23 @@ impl App {
 
     fn home(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let p = pal();
+        if let UpdateState::Available(rel) = &self.update {
+            let rel = rel.clone();
+            group(ui, |ui| {
+                row(
+                    ui,
+                    "A new version is ready",
+                    &format!("Build {}. It installs in a few seconds and keeps your settings.", rel.build),
+                    |ui| {
+                        if primary(ui, "Update now").clicked() {
+                            self.start_update(rel.clone(), ctx);
+                            self.page = Page::About;
+                        }
+                    },
+                );
+            });
+            ui.add_space(12.0);
+        }
         let (state, line, col) = self.status_text();
         panel(ui, |ui| {
             ui.horizontal(|ui| {
@@ -923,6 +1008,54 @@ impl App {
             }
         });
 
+        section(ui, "Updates");
+        let ctx = ui.ctx().clone();
+        group(ui, |ui| {
+            let title = format!("Ghostwrite {}", system::version());
+            let (line, done) = match &self.update {
+                UpdateState::Idle => ("Updates download and install from here, and keep your settings.".to_string(), None),
+                UpdateState::Checking => ("Checking for a new version…".to_string(), None),
+                UpdateState::UpToDate => ("You have the latest version.".to_string(), None),
+                UpdateState::Available(r) => (format!("Build {} is ready to install.", r.build), None),
+                UpdateState::Downloading(d) => (format!("Downloading… {:.0}%", d * 100.0), Some(*d)),
+                UpdateState::Installing => ("Installing. Ghostwrite will reopen in a moment.".to_string(), None),
+                UpdateState::Failed(e) => (e.clone(), None),
+            };
+            let mut check = false;
+            let mut install = None;
+            row(ui, &title, &line, |ui| match &self.update {
+                UpdateState::Idle | UpdateState::Failed(_) => {
+                    if secondary(ui, "Check for updates").clicked() {
+                        check = true;
+                    }
+                }
+                UpdateState::UpToDate => {
+                    if secondary(ui, "Check again").clicked() {
+                        check = true;
+                    }
+                    badge(ui, "Up to date", pal().ok);
+                }
+                UpdateState::Available(r) => {
+                    if primary(ui, "Update now").clicked() {
+                        install = Some(r.clone());
+                    }
+                }
+                UpdateState::Checking | UpdateState::Downloading(_) | UpdateState::Installing => {
+                    ui.add(egui::Spinner::new().size(18.0).color(pal().accent));
+                }
+            });
+            if let Some(d) = done {
+                progress(ui, d);
+                ui.add_space(12.0);
+            }
+            if check {
+                self.check_for_update(&ctx, false);
+            }
+            if let Some(r) = install {
+                self.start_update(r, &ctx);
+            }
+        });
+
         section(ui, "Help");
         group(ui, |ui| {
             row(ui, "Log file", "Says why a suggestion did or didn't appear. It never records what you type.", |ui| {
@@ -943,20 +1076,6 @@ impl App {
             ui.add(egui::Label::new(RichText::new(
                 "Ghostwrite reads the text box you're typing in, sends it to Ollama on this PC, and shows the reply. There's no account, no cloud and no tracking. Password boxes are skipped.",
             ).size(14.5)).wrap());
-        });
-
-        section(ui, "Updates");
-        group(ui, |ui| {
-            row(
-                ui,
-                &format!("Ghostwrite {}", system::version()),
-                "Download Ghostwrite.zip, open it and double-click Ghostwrite.exe. It updates in place and keeps your settings.",
-                |ui| {
-                    if primary(ui, "Get the latest").clicked() {
-                        system::open_url(system::RELEASES_URL);
-                    }
-                },
-            );
         });
 
         ui.add_space(14.0);
@@ -1088,6 +1207,10 @@ impl App {
         let p = pal();
         self.handle_messages();
         self.refresh_status(ctx);
+        if !self.update_started {
+            self.update_started = true;
+            self.check_for_update(ctx, true);
+        }
         ctx.request_repaint_after(Duration::from_secs(3));
 
         egui::SidePanel::left("nav")
