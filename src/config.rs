@@ -32,6 +32,8 @@ pub struct Config {
     pub app_context: bool,
     /// Learn from sentences you finish typing (kept encrypted on this PC). Off unless you turn it on.
     pub learning: bool,
+    /// "system" (follow Windows), "light" or "dark".
+    pub appearance: String,
     /// Fix typos when you finish a word (space, full stop or comma).
     pub autocorrect: bool,
     /// A few sentences about you, given with every suggestion.
@@ -69,6 +71,7 @@ impl Default for Config {
             app_context: true,
             learning: false,
             autocorrect: true,
+            appearance: "system".into(),
             about_you: String::new(),
             app_notes: Default::default(),
             font: "Segoe UI".into(),
