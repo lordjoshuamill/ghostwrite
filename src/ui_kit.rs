@@ -409,12 +409,29 @@ pub fn row(ui: &mut Ui, title: &str, subtitle: &str, right: impl FnOnce(&mut Ui)
     row_with(ui, None, title, subtitle, right);
 }
 
+/// What sits at the front of a row: an icon tile, or a model family's tile.
+#[derive(Clone, Copy)]
+pub enum Lead {
+    Icon(Icon),
+    Family(Family),
+}
+
+/// A row with a model family's tile in front, as model marketplaces show a
+/// maker's mark beside each model.
+pub fn row_lead(ui: &mut Ui, lead: Lead, title: &str, subtitle: &str, right: impl FnOnce(&mut Ui)) {
+    row_with_lead(ui, Some(lead), title, subtitle, right);
+}
+
 /// A row with a small coloured icon tile in front, like Apple's settings.
 pub fn row_icon(ui: &mut Ui, icon: Icon, title: &str, subtitle: &str, right: impl FnOnce(&mut Ui)) {
     row_with(ui, Some(icon), title, subtitle, right);
 }
 
 fn row_with(ui: &mut Ui, icon: Option<Icon>, title: &str, subtitle: &str, right: impl FnOnce(&mut Ui)) {
+    row_with_lead(ui, icon.map(Lead::Icon), title, subtitle, right);
+}
+
+fn row_with_lead(ui: &mut Ui, icon: Option<Lead>, title: &str, subtitle: &str, right: impl FnOnce(&mut Ui)) {
     let id = ui.id().with(("row", title));
     // The control's width from the last frame decides how wide the text can be.
     let right_w: f32 = ui.ctx().data(|d| d.get_temp(id)).unwrap_or(110.0);
@@ -433,9 +450,12 @@ fn row_with(ui: &mut Ui, icon: Option<Icon>, title: &str, subtitle: &str, right:
     let h = (pad * 2.0 + title_h + sub_h).max(52.0);
     ui.allocate_ui_with_layout(Vec2::new(w, h), Layout::left_to_right(Align::Center), |ui| {
         ui.set_min_height(h);
-        if let Some(icon) = icon {
+        if let Some(lead) = icon {
             let (r, _) = ui.allocate_exact_size(Vec2::new(30.0, 30.0), Sense::hover());
-            icon_tile(ui.painter(), r, icon);
+            match lead {
+                Lead::Icon(icon) => icon_tile(ui.painter(), r, icon),
+                Lead::Family(f) => family_tile(ui.painter(), r, f),
+            }
             ui.add_space(12.0 - ui.spacing().item_spacing.x);
         }
         ui.allocate_ui_with_layout(Vec2::new(text_w, h), Layout::top_down(Align::Min), |ui| {
@@ -897,6 +917,72 @@ pub fn gradient_rect(painter: &egui::Painter, rect: Rect, radius: f32, a: Color3
         mesh.add_triangle(0, 1 + i, 1 + (i + 1) % n);
     }
     painter.add(egui::Shape::mesh(mesh));
+}
+
+/// A model family, told from the model's name, for its tile in the library.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Family {
+    Qwen,
+    Gemma,
+    Phi,
+    SmolLm,
+    Granite,
+    Mistral,
+    DeepSeek,
+    Other(char),
+}
+
+impl Family {
+    pub fn of(name: &str) -> Family {
+        let l = name.to_lowercase();
+        let base = l.rsplit('/').next().unwrap_or(&l);
+        if base.contains("qwen") {
+            Family::Qwen
+        } else if base.contains("gemma") {
+            Family::Gemma
+        } else if base.contains("phi") {
+            Family::Phi
+        } else if base.contains("smollm") {
+            Family::SmolLm
+        } else if base.contains("granite") {
+            Family::Granite
+        } else if base.contains("mistral") || base.contains("ministral") {
+            Family::Mistral
+        } else if base.contains("deepseek") {
+            Family::DeepSeek
+        } else {
+            Family::Other(base.chars().find(|c| c.is_alphabetic()).unwrap_or('?').to_ascii_uppercase())
+        }
+    }
+
+    /// The tile's letter and colours.
+    fn look(self) -> (char, Color32, Color32) {
+        let c = |r, g, b| Color32::from_rgb(r, g, b);
+        match self {
+            Family::Qwen => ('Q', c(139, 124, 255), c(98, 72, 230)),
+            Family::Gemma => ('G', c(90, 160, 255), c(36, 100, 230)),
+            Family::Phi => ('P', c(80, 200, 190), c(20, 140, 150)),
+            Family::SmolLm => ('S', c(255, 196, 70), c(245, 140, 20)),
+            Family::Granite => ('G', c(120, 140, 170), c(70, 85, 115)),
+            Family::Mistral => ('M', c(255, 150, 80), c(235, 90, 40)),
+            Family::DeepSeek => ('D', c(90, 120, 255), c(50, 70, 210)),
+            Family::Other(ch) => (ch, c(174, 174, 178), c(110, 110, 115)),
+        }
+    }
+}
+
+/// A model family's tile: its letter in white on its colour.
+pub fn family_tile(painter: &egui::Painter, rect: Rect, f: Family) {
+    let (ch, a, b) = f.look();
+    gradient_rect(painter, rect, rect.width() * 0.27, a, b);
+    painter.text(rect.center(), egui::Align2::CENTER_CENTER, ch, FontId::new(rect.height() * 0.52, semibold_family()), Color32::WHITE);
+}
+
+/// A small heading between groups of rows inside one list.
+pub fn list_heading(ui: &mut Ui, text: &str) {
+    ui.add_space(12.0);
+    ui.label(strong(text, 12.5).color(pal().muted));
+    ui.add_space(4.0);
 }
 
 /// The icon in its coloured tile.
