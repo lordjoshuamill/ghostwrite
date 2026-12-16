@@ -698,16 +698,23 @@ impl App {
 
     fn try_it(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let p = pal();
-        ui.label(muted("Type a sentence and pause. Tab takes the next word, and the key above Tab takes it all."));
+        let n = self.cfg.tab_words.clamp(1, 3);
+        let tab_says = if n == 1 { "Tab takes the next word".to_string() } else { format!("Tab takes the next {n} words") };
+        ui.label(muted(format!("Type a sentence and pause. {tab_says}, Ctrl + Right arrow takes one, and the key above Tab takes it all.")));
         ui.add_space(8.0);
 
         // Tab and the key above Tab accept, as they do in other apps.
         let mut accept_all = false;
         let mut accept_word = false;
+        let mut take = n;
         if self.try_suggestion.is_some() {
             ui.input_mut(|i| {
                 if i.consume_key(egui::Modifiers::NONE, egui::Key::Tab) {
                     accept_word = true;
+                }
+                if i.consume_key(egui::Modifiers::CTRL, egui::Key::ArrowRight) {
+                    accept_word = true;
+                    take = 1;
                 }
                 if i.consume_key(egui::Modifiers::NONE, egui::Key::Backtick) {
                     accept_all = true;
@@ -716,7 +723,7 @@ impl App {
         }
         if let Some(s) = self.try_suggestion.clone() {
             if accept_all || accept_word {
-                let (ins, rest) = if accept_all { (s, String::new()) } else { crate::text::next_word(&s) };
+                let (ins, rest) = if accept_all { (s, String::new()) } else { crate::text::next_words(&s, take) };
                 self.try_text.push_str(&ins);
                 self.try_requested_for = self.try_text.clone();
                 self.try_suggestion = if rest.trim().is_empty() { None } else { Some(rest) };
@@ -1427,13 +1434,20 @@ impl App {
 
     fn shortcuts(&mut self, ui: &mut egui::Ui) {
         page_header(ui, "Shortcuts", "These work while grey text is showing. Otherwise your keys behave as usual.");
+        let n = self.cfg.tab_words.clamp(1, 3);
+        let tab_what = match n {
+            1 => "Take the next word",
+            2 => "Take the next 2 words",
+            _ => "Take the next 3 words",
+        };
         group(ui, |ui| {
-            let rows: [(&str, &[&str]); 6] = [
-                ("Take the next word", &["Tab"]),
+            let rows: [(&str, &[&str]); 7] = [
+                (tab_what, &["Tab"]),
+                ("Take one word at a time", &["Ctrl", "\u{2192}"]),
                 ("Take the whole suggestion", &["`"]),
                 ("Hide the suggestion", &["Esc"]),
                 ("Suggest now, without waiting", &["Ctrl", "`"]),
-                ("A normal Tab", &["Shift", "Tab"]),
+                ("A normal Tab: Esc first, then Tab", &["Esc", "Tab"]),
                 ("Hide by clicking", &["Click"]),
             ];
             for (k, (what, keys)) in rows.iter().enumerate() {
@@ -1448,7 +1462,17 @@ impl App {
             }
         });
         ui.add_space(8.0);
-        ui.label(small_muted("` is the key above Tab, left of 1. Changing these keys is planned for a later version."));
+        ui.label(small_muted("` is the key above Tab, left of 1. Tab presses right after you take words stay in Ghostwrite for a moment, so pressing Tab quickly never jumps to another box or app. Changing these keys is planned for a later version."));
+
+        section(ui, "Tab");
+        group(ui, |ui| {
+            let mut pick = n - 1;
+            row_icon(ui, Icon::Keyboard, "Words per Tab", "How many words each Tab press takes. Ctrl + Right arrow always takes one.", |ui| {
+                if segmented(ui, "tab-words", &mut pick, &["1", "2", "3"]) {
+                    self.cfg.tab_words = pick + 1;
+                }
+            });
+        });
 
         section(ui, "Look");
         group(ui, |ui| {

@@ -44,6 +44,8 @@ pub struct Config {
     pub font: String,
     /// Show a small "Tab" key after the suggestion.
     pub key_hint: bool,
+    /// How many words each Tab press takes (1, 2 or 3).
+    pub tab_words: usize,
     /// The welcome walkthrough has been finished or skipped.
     pub onboarded: bool,
 }
@@ -80,6 +82,7 @@ impl Default for Config {
             app_notes: Default::default(),
             font: "Segoe UI".into(),
             key_hint: true,
+            tab_words: 1,
             onboarded: false,
         }
     }
@@ -178,6 +181,7 @@ fn migrate(mut c: Config) -> Config {
     if c.debounce_ms == 180 {
         c.debounce_ms = 100;
     }
+    c.tab_words = c.tab_words.clamp(1, 3);
     c
 }
 
