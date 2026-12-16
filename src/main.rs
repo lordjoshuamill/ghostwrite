@@ -21,7 +21,7 @@ mod update;
 mod net;
 mod library;
 
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Mutex, OnceLock, RwLock};
 
@@ -36,6 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WM_APP_ACTIVITY: u32 = WM_APP + 1; // wparam 1 = typing key (schedule a suggestion)
 const WM_APP_SHOW: u32 = WM_APP + 2;
+/// wparam: how many words to take (0 = the "words per Tab" setting).
 const WM_APP_ACCEPT_WORD: u32 = WM_APP + 3;
 const WM_APP_ACCEPT_ALL: u32 = WM_APP + 4;
 const WM_APP_DISMISS: u32 = WM_APP + 5;
@@ -48,6 +49,8 @@ const TIMER_WATCH: usize = 2;
 const TIMER_QUICK: usize = 3;
 /// Steps the fade-in of a new suggestion.
 const TIMER_FADE: usize = 4;
+/// Writes one log line for a burst of extra accept presses.
+const TIMER_HELD_BACK: usize = 6;
 /// Hides a suggestion that no longer fits (wparam = generation).
 const WM_APP_HIDE_IF: u32 = WM_APP + 8;
 /// A moment after space or punctuation, check the word just finished.
@@ -56,6 +59,8 @@ const TIMER_SPELL: usize = 5;
 const WM_APP_CORRECT: u32 = WM_APP + 9;
 /// Backspace right after a fix: put the original word back.
 const WM_APP_UNDO_FIX: u32 = WM_APP + 10;
+/// The hook kept an extra Tab (or Ctrl+Right, or the key above Tab) from reaching the app.
+const WM_APP_HELD_BACK: u32 = WM_APP + 11;
 /// Worker jobs: a suggestion, a quick type-through check, or a spelling check.
 const JOB_SUGGEST: u8 = 0;
 const JOB_QUICK: u8 = 1;
@@ -72,6 +77,25 @@ const INJECT_TAG: usize = 0x4757_5254; // "GWRT"
 const SCAN_KEY_ABOVE_TAB: u32 = 0x29;
 
 static OVERLAY: AtomicIsize = AtomicIsize::new(0);
+/// The foreground window when the shown suggestion was made. Accept keys are
+/// only taken while the same window is in front, so they never type elsewhere.
+static FG_AT_SHOW: AtomicIsize = AtomicIsize::new(0);
+/// After an accept the grey text hides until the app shows the typed words and
+/// the rest is drawn at the new caret. Until this time (ms on `now_ms`), Tab and
+/// the other accept keys still belong to Ghostwrite, so quick repeated presses
+/// keep taking words instead of leaking into the app as real Tabs.
+static CLAIM_UNTIL: AtomicU64 = AtomicU64::new(0);
+/// Keys whose key-down the hook swallowed, so their key-up is swallowed too.
+static SWALLOWED: AtomicU32 = AtomicU32::new(0);
+const SW_TAB: u32 = 1;
+const SW_ABOVE_TAB: u32 = 2;
+const SW_RIGHT: u32 = 4;
+const SW_ESC: u32 = 8;
+/// How long accept keys stay claimed after taking words, while more is left.
+const CLAIM_MORE_MS: u64 = 1500;
+/// After the last word is taken (or an extra press), how long extra presses are
+/// still absorbed before Tab behaves normally again.
+const CLAIM_DONE_MS: u64 = 600;
 static VISIBLE: AtomicBool = AtomicBool::new(false);
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -107,8 +131,36 @@ static CFG: OnceLock<RwLock<config::Config>> = OnceLock::new();
 static CFG_VERSION: AtomicU64 = AtomicU64::new(0);
 /// Counts accepts, so the worker knows to wait for the app to show the typed text.
 static ACCEPT_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Extra accept presses absorbed in the current burst (for the log).
+static HELD_BACK: AtomicU64 = AtomicU64::new(0);
 /// What the last accept typed.
 static ACCEPTED: Mutex<String> = Mutex::new(String::new());
+
+/// Milliseconds since Ghostwrite started.
+fn now_ms() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+fn foreground() -> isize {
+    unsafe { GetForegroundWindow().0 as isize }
+}
+
+/// Stores a suggestion to show, unless something newer (a key, an accept) has
+/// happened since the worker started on it. Checked under the lock, so an old
+/// result can never replace the rest of a suggestion you are tabbing through.
+fn set_shown(gen: u64, text: String, anchor: uia::Anchor) -> bool {
+    let mut st = state();
+    if gen != GENERATION.load(Ordering::SeqCst) {
+        return false;
+    }
+    st.text = text;
+    st.anchor = Some(anchor);
+    st.caret_at_show = uia::system_caret();
+    st.fg_at_show = foreground();
+    FG_AT_SHOW.store(st.fg_at_show, Ordering::SeqCst);
+    true
+}
 
 fn cfg() -> config::Config {
     CFG.get().map(|c| c.read().unwrap().clone()).unwrap_or_default()
@@ -271,7 +323,11 @@ fn main() {
         let ms = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), hinst, 0).expect("mouse hook");
         SetTimer(hwnd, TIMER_WATCH, 150, None);
         config::log("running");
-        notify(hwnd, "Ghostwrite is running", "Type in any app and pause. Tab takes the next word.");
+        let tab_says = match cfg.tab_words.clamp(1, 3) {
+            1 => "Tab takes the next word.".to_string(),
+            n => format!("Tab takes the next {n} words."),
+        };
+        notify(hwnd, "Ghostwrite is running", &format!("Type in any app and pause. {tab_says}"));
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -390,17 +446,9 @@ fn worker(mut cfg: config::Config, rx: std::sync::mpsc::Receiver<(u64, u8)>) {
         if quick {
             // Typing through a shown suggestion: keep the part that still fits,
             // without asking the model. Anything else hides it until the pause.
-            match text::reuse(&last_ctx, &last_sugg, &info.before) {
-                Some(s) if gen == GENERATION.load(Ordering::SeqCst) => {
-                    {
-                        let mut st = state();
-                        st.text = s;
-                        st.anchor = Some(info.anchor);
-                        st.caret_at_show = uia::system_caret();
-                        st.fg_at_show = unsafe { GetForegroundWindow().0 as isize };
-                    }
-                    post(WM_APP_SHOW, gen as usize);
-                }
+            let kept = text::reuse(&last_ctx, &last_sugg, &info.before);
+            match kept {
+                Some(s) if set_shown(gen, s.clone(), info.anchor) => post(WM_APP_SHOW, gen as usize),
                 _ => post(WM_APP_HIDE_IF, gen as usize),
             }
             continue;
@@ -441,15 +489,8 @@ fn worker(mut cfg: config::Config, rx: std::sync::mpsc::Receiver<(u64, u8)>) {
                 s
             }
         };
-        if sugg.is_empty() || gen != GENERATION.load(Ordering::SeqCst) {
+        if sugg.is_empty() || !set_shown(gen, sugg, info.anchor) {
             continue;
-        }
-        {
-            let mut st = state();
-            st.text = sugg;
-            st.anchor = Some(info.anchor);
-            st.caret_at_show = uia::system_caret();
-            st.fg_at_show = unsafe { GetForegroundWindow().0 as isize };
         }
         let place = match info.anchor {
             uia::Anchor::Caret(_) => "at the caret",
@@ -549,40 +590,94 @@ fn is_modifier(vk: u32) -> bool {
         .any(|k| k.0 as u32 == vk)
 }
 
+/// Swallows the key-up of a key whose key-down was swallowed.
+fn swallow_up(bit: u32) -> bool {
+    SWALLOWED.fetch_and(!bit, Ordering::SeqCst) & bit != 0
+}
+
 unsafe extern "system" fn kb_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-        let down = wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN;
+        let msg = wparam.0 as u32;
+        let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+        let up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
         let ours = kb.dwExtraInfo == INJECT_TAG;
-        if down && !ours && !is_modifier(kb.vkCode) {
+        let vk = kb.vkCode;
+        let above_tab = kb.scanCode == SCAN_KEY_ABOVE_TAB;
+
+        // A key whose press we kept from the app: keep its release too, so the
+        // app never sees half a key press.
+        if up && !ours {
+            let bit = if vk == VK_TAB.0 as u32 {
+                SW_TAB
+            } else if above_tab {
+                SW_ABOVE_TAB
+            } else if vk == VK_RIGHT.0 as u32 {
+                SW_RIGHT
+            } else if vk == VK_ESCAPE.0 as u32 {
+                SW_ESC
+            } else {
+                0
+            };
+            if bit != 0 && swallow_up(bit) {
+                return LRESULT(1);
+            }
+        }
+
+        if down && !ours && !is_modifier(vk) {
             let ctrl = key_down(VK_CONTROL);
             let alt = key_down(VK_MENU);
             let shift = key_down(VK_SHIFT);
             let win = key_down(VK_LWIN) || key_down(VK_RWIN);
             let altgr = ctrl && alt;
-            let vk = kb.vkCode;
-            let above_tab = kb.scanCode == SCAN_KEY_ABOVE_TAB;
 
             if ENABLED.load(Ordering::SeqCst) {
                 // Ctrl + key above Tab: ask for a suggestion right now.
                 if ctrl && !alt && above_tab {
+                    SWALLOWED.fetch_or(SW_ABOVE_TAB, Ordering::SeqCst);
                     post(WM_APP_FORCE, 0);
                     return LRESULT(1);
                 }
-                if VISIBLE.load(Ordering::SeqCst) && !ctrl && !alt && !win {
-                    if vk == VK_TAB.0 as u32 && !shift {
+
+                // Accept keys only count in the window the suggestion was made
+                // for. If another window came to the front, drop the suggestion
+                // and let the key through untouched.
+                let same_window = foreground() == FG_AT_SHOW.load(Ordering::SeqCst);
+                let visible = VISIBLE.load(Ordering::SeqCst);
+                if visible && !same_window {
+                    post(WM_APP_DISMISS, 0);
+                }
+                let showing = visible && same_window;
+                // Just after taking words, before the rest is drawn again.
+                let claimed = !visible && same_window && now_ms() < CLAIM_UNTIL.load(Ordering::SeqCst);
+
+                if (showing || claimed) && !alt && !win {
+                    let tab = vk == VK_TAB.0 as u32;
+                    let right = vk == VK_RIGHT.0 as u32;
+                    if tab && !ctrl && !shift {
+                        SWALLOWED.fetch_or(SW_TAB, Ordering::SeqCst);
                         post(WM_APP_ACCEPT_WORD, 0);
                         return LRESULT(1);
                     }
-                    if above_tab && !shift {
+                    if right && ctrl && !shift {
+                        SWALLOWED.fetch_or(SW_RIGHT, Ordering::SeqCst);
+                        post(WM_APP_ACCEPT_WORD, 1);
+                        return LRESULT(1);
+                    }
+                    if above_tab && !ctrl && !shift {
+                        SWALLOWED.fetch_or(SW_ABOVE_TAB, Ordering::SeqCst);
                         post(WM_APP_ACCEPT_ALL, 0);
                         return LRESULT(1);
                     }
-                    if vk == VK_ESCAPE.0 as u32 {
+                    if vk == VK_ESCAPE.0 as u32 && !ctrl {
+                        SWALLOWED.fetch_or(SW_ESC, Ordering::SeqCst);
                         post(WM_APP_DISMISS, 0);
                         return LRESULT(1);
                     }
                 }
+                // Any other key ends the claim: Tab is a normal Tab again.
+                CLAIM_UNTIL.store(0, Ordering::SeqCst);
+
                 let plain = !(ctrl || alt || win);
                 // Backspace straight after a typo fix puts the original word back.
                 if vk == VK_BACK.0 as u32 && plain {
@@ -609,10 +704,12 @@ unsafe extern "system" fn kb_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
 unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let m = wparam.0 as u32;
-        if (m == WM_LBUTTONDOWN || m == WM_RBUTTONDOWN || m == WM_MBUTTONDOWN || m == WM_MOUSEWHEEL)
-            && VISIBLE.load(Ordering::SeqCst)
-        {
-            post(WM_APP_DISMISS, 0);
+        if m == WM_LBUTTONDOWN || m == WM_RBUTTONDOWN || m == WM_MBUTTONDOWN || m == WM_MOUSEWHEEL {
+            // A click can move the caret anywhere, so Tab is a normal Tab again.
+            CLAIM_UNTIL.store(0, Ordering::SeqCst);
+            if VISIBLE.load(Ordering::SeqCst) {
+                post(WM_APP_DISMISS, 0);
+            }
         }
     }
     CallNextHookEx(HHOOK::default(), code, wparam, lparam)
@@ -655,18 +752,50 @@ fn hide() {
     }
 }
 
-fn accept(all: bool) {
-    let text = std::mem::take(&mut state().text);
-    hide();
-    if text.is_empty() {
+/// Takes words from the suggestion: `words` of them, or all of it.
+///
+/// What is left stays in memory, so the next Tab can take more straight away,
+/// even before the app has shown the typed words and the grey text is drawn
+/// again. Tab presses with nothing left are absorbed for a moment so a burst of
+/// presses never spills into the app as real Tabs.
+fn accept(words: Option<usize>) {
+    let now = now_ms();
+    // Only type into the window the suggestion was made for.
+    if foreground() != FG_AT_SHOW.load(Ordering::SeqCst) {
+        CLAIM_UNTIL.store(0, Ordering::SeqCst);
+        hide();
+        state().text.clear();
         return;
     }
-    let (insert, rest) = if all { (text.clone(), String::new()) } else { text::next_word(&text) };
+    let insert = {
+        let mut st = state();
+        // Anything the worker is still preparing is now out of date.
+        GENERATION.fetch_add(1, Ordering::SeqCst);
+        if st.text.trim().is_empty() {
+            st.text.clear();
+            String::new()
+        } else {
+            let (insert, rest) = match words {
+                Some(n) => text::next_words(&st.text, n),
+                None => (st.text.clone(), String::new()),
+            };
+            st.text = if rest.trim().is_empty() { String::new() } else { rest };
+            insert
+        }
+    };
+    hide();
+    let more = !state().text.is_empty();
+    CLAIM_UNTIL.store(now + if more { CLAIM_MORE_MS } else { CLAIM_DONE_MS }, Ordering::SeqCst);
+    if insert.is_empty() {
+        // Nothing left to take: this press was kept from the app on purpose.
+        post(WM_APP_HELD_BACK, 0);
+        return;
+    }
     *ACCEPTED.lock().unwrap() = insert.clone();
     ACCEPT_SEQ.fetch_add(1, Ordering::SeqCst);
     send_text(&insert);
     config::add_words(insert.split_whitespace().count() as u64);
-    if !rest.trim().is_empty() {
+    if more {
         // The worker sees the new text, matches it to the old suggestion and
         // shows the rest at the new caret without calling the model.
         unsafe {
@@ -782,16 +911,40 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_APP_ACCEPT_WORD => {
-            accept(false);
+            // 0 means Tab: as many words as the "Words per Tab" setting.
+            let n = if wparam.0 == 0 { cfg().tab_words.clamp(1, 3) } else { wparam.0 };
+            accept(Some(n));
             LRESULT(0)
         }
         WM_APP_ACCEPT_ALL => {
-            accept(true);
+            accept(None);
+            LRESULT(0)
+        }
+        WM_APP_HELD_BACK => {
+            HELD_BACK.fetch_add(1, Ordering::SeqCst);
+            // One log line per burst, written once the burst is over.
+            SetTimer(hwnd, TIMER_HELD_BACK, 1000, None);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_HELD_BACK => {
+            let _ = KillTimer(hwnd, TIMER_HELD_BACK);
+            let n = HELD_BACK.swap(0, Ordering::SeqCst);
+            if n > 0 {
+                config::log(&format!(
+                    "kept {n} extra accept key press{} from reaching the app (the suggestion was already taken)",
+                    if n == 1 { "" } else { "es" }
+                ));
+            }
             LRESULT(0)
         }
         WM_APP_DISMISS => {
             hide();
-            GENERATION.fetch_add(1, Ordering::SeqCst);
+            CLAIM_UNTIL.store(0, Ordering::SeqCst);
+            {
+                let mut st = state();
+                GENERATION.fetch_add(1, Ordering::SeqCst);
+                st.text.clear();
+            }
             LRESULT(0)
         }
         WM_APP_TRAY => {

@@ -85,6 +85,22 @@ pub fn next_word(s: &str) -> (String, String) {
     (s[..idx].to_string(), s[idx..].to_string())
 }
 
+/// Splits off the next `n` words (at least one), the way pressing Tab `n`
+/// times would. Returns (to_insert, remaining).
+pub fn next_words(s: &str, n: usize) -> (String, String) {
+    let mut insert = String::new();
+    let mut rest = s.to_string();
+    for _ in 0..n.max(1) {
+        if rest.trim().is_empty() {
+            break;
+        }
+        let (w, r) = next_word(&rest);
+        insert.push_str(&w);
+        rest = r;
+    }
+    (insert, rest)
+}
+
 /// Extra things placed before the typed text: a note the person wrote about
 /// themselves, a note for this app, and sentences learning kept.
 #[derive(Default)]
@@ -429,6 +445,17 @@ mod tests {
         assert_eq!(next_word(" world again"), (" world".into(), " again".into()));
         assert_eq!(next_word("s for"), ("s".into(), " for".into()));
         assert_eq!(next_word("end"), ("end".into(), "".into()));
+    }
+
+    #[test]
+    fn next_words_takes_several() {
+        assert_eq!(next_words(" world again and", 1), (" world".into(), " again and".into()));
+        assert_eq!(next_words(" world again and", 2), (" world again".into(), " and".into()));
+        assert_eq!(next_words("s for the day", 3), ("s for the".into(), " day".into()));
+        // Asking for more words than are left takes what is there.
+        assert_eq!(next_words(" two words", 5), (" two words".into(), "".into()));
+        // Zero is treated as one.
+        assert_eq!(next_words(" one two", 0), (" one".into(), " two".into()));
     }
 
     #[test]

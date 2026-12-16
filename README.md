@@ -17,7 +17,7 @@
 
 ## What it does
 
-- **Suggests as you type:** pause for a moment and grey text appears after your caret. Tab takes the next word, the key above Tab takes it all, Esc hides it.
+- **Suggests as you type:** pause for a moment and grey text appears after your caret. Tab takes the next word (or 2 or 3, your choice), Ctrl + Right arrow takes one word, the key above Tab takes it all, Esc hides it.
 - **Fixes typos:** finish a word and a clear typo is corrected. Backspace straight after puts your word back.
 - **Sounds like you:** an optional note about you, notes for single apps, and opt-in learning that stays encrypted on your PC.
 - **A model library in the app:** hand-picked small open models and a search of Hugging Face, with pause, resume and cancel for downloads.
@@ -96,7 +96,8 @@ keyboard/mouse hooks ──► main thread (message loop, overlay, tray)
                               │
                               ▼
                         overlay shows grey text at caret
-Tab ► types next word (SendInput) ► worker re-shows the rest at the new caret, no model call
+Tab ► types the next word(s) (SendInput) ► worker re-shows the rest at the new caret, no model call
+    (the rest is kept in memory, so quick extra Tabs keep taking words instead of reaching the app)
 ```
 
 **Tech stack**: Rust with the `windows` crate, and egui for the app window. One small .exe (about 5 MB), no runtime to install, fast hooks. Cross-compiles from Linux, so it can be built anywhere.
@@ -105,7 +106,8 @@ Tab ► types next word (SendInput) ► worker re-shows the rest at the new care
 
 **MVP scope (built)**
 - Suggestions in any app with UI Automation text support
-- Tab = next word, key above Tab (` on US layouts) = whole suggestion, Esc = dismiss, Ctrl + key above Tab = suggest now
+- Tab = next word (1, 2 or 3 words per press, set in Shortcuts), Ctrl + Right arrow = one word, key above Tab (` on US layouts) = whole suggestion, Esc = dismiss, Ctrl + key above Tab = suggest now
+- Tab presses right after taking words stay with Ghostwrite for a moment (1.5 s while words are left, 0.6 s after the last), and only in the window the suggestion was made for, so a burst of Tabs never moves focus or types into another app
 - Keeps the rest of a suggestion while you type along with it, without a new model call
 - Skips password fields, read-only fields, and a deny list (password managers, terminals, remote desktop)
 - Tray icon: turn on/off, open settings, quit
@@ -126,7 +128,7 @@ Tab ► types next word (SendInput) ► worker re-shows the rest at the new care
 - Latency: on a CPU-only PC a 1.5B model can take 300 to 800 ms. The 0.5B model helps
 - Antivirus: global keyboard hooks plus SendInput look like a keylogger to some security tools. Signing and clear docs help
 - Admin apps: a normal-level app can't hook or type into apps running as admin
-- Shortcut clashes: Ctrl+` is VS Code's terminal toggle; Tab is swallowed only while a suggestion shows
+- Shortcut clashes: Ctrl+` is VS Code's terminal toggle; Tab is swallowed only while a suggestion shows, or for a moment right after taking one
 
 ## 4. Run it on Windows
 
@@ -142,15 +144,17 @@ To update, click **Update now** in the app when a new build is ready (General > 
 - **You:** a short note about you that every suggestion gets, notes for single apps (like "Reply in English" for WhatsApp), and learning: when turned on, it keeps sentences you finish, encrypted with your Windows account, and shows the model a few similar ones. "Forget what it learned" deletes them.
 - **Apps:** turn Ghostwrite off in chosen apps (pick from open apps or type a name)
 - **Model:** pick or delete a downloaded model; a library of hand-picked open models and a Hugging Face search, with pause, resume and cancel; and wait time, suggestion length and creativity
-- **Shortcuts:** the keys
+- **Shortcuts:** the keys, and how many words each Tab takes
 - **General:** appearance, start with Windows, typo fixing, the welcome tour, updates, the log and settings files, privacy note
 
 
 **Using it:** open Notepad, type a sentence, then pause. Grey text appears after the caret.
-- **Tab**: accept the next word
+- **Tab**: accept the next word (or the next 2 or 3: Shortcuts > Words per Tab)
+- **Ctrl + Right arrow**: accept one word
 - **` (key above Tab)**: accept the whole suggestion
 - **Esc**: dismiss
 - **Ctrl + `**: ask for a suggestion now
+- **Esc, then Tab**: a normal Tab while grey text is showing
 
 Settings: tray icon, "Open settings file". Restart Ghostwrite after editing. File: `%APPDATA%\Ghostwrite\config.json`. Errors are logged to `ghostwrite.log` in the same folder (typed text is never logged).
 
@@ -161,6 +165,7 @@ Settings: tray icon, "Open settings file". Restart Ghostwrite after editing. Fil
    - "did not answer ... Is Ollama running": open Ollama from the Start menu, or run `ollama pull qwen2.5:1.5b`
    - "not a text field: control type ...": that app doesn't expose its text to Windows; send the line so support can be added
    - "on the excluded list": remove the app from `excluded_apps` in settings
+   - "kept N extra accept key presses from reaching the app": you pressed Tab after the whole suggestion was taken; Ghostwrite held those presses back so they didn't move focus or type elsewhere
 
 ### Build from source
 
