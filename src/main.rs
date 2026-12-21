@@ -294,7 +294,7 @@ fn main() {
     let cfg = config::load();
     ENABLED.store(cfg.enabled, Ordering::SeqCst);
     CFG.set(RwLock::new(cfg.clone())).ok();
-    config::log("ghostwrite starting");
+    config::log(&format!("ghostwrite {} starting", system::version()));
     if first_run || opened_by_user {
         system::open_settings();
     }
