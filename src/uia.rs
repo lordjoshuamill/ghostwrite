@@ -1,7 +1,10 @@
 //! Reads the focused text field through Windows UI Automation (the Windows
 //! counterpart of the macOS Accessibility API) and finds where the caret is.
 
-use windows::core::{Interface, BSTR};
+use std::cell::RefCell;
+use std::time::{Duration, Instant};
+
+use windows::core::{Interface, BSTR, VARIANT};
 use windows::Win32::Foundation::{BOOL, HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::Com::{
@@ -63,80 +66,158 @@ impl std::fmt::Display for Skip {
 
 pub struct Reader {
     uia: IUIAutomation,
+    /// A text box found inside a frame (like WhatsApp's web view) that Windows
+    /// reported as focused, kept with that frame so the next read is quick.
+    inner: RefCell<Option<(IUIAutomationElement, IUIAutomationElement)>>,
+    /// A frame searched a moment ago with no text box focused inside it.
+    empty: RefCell<Option<(IUIAutomationElement, Instant)>>,
 }
+
+/// How long a frame with nothing focused inside is left alone before it is
+/// searched again, so typing in an app with no text box stays cheap.
+const EMPTY_FRAME_WAIT: Duration = Duration::from_secs(4);
 
 impl Reader {
     pub fn new() -> windows::core::Result<Self> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
-            Ok(Reader { uia })
+            Ok(Reader { uia, inner: RefCell::new(None), empty: RefCell::new(None) })
         }
     }
 
     pub fn read(&self, max_chars: i32) -> Result<FieldInfo, Skip> {
         unsafe {
             let el = self.uia.GetFocusedElement().map_err(|_| Skip::NoFocus)?;
-            if el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false) {
-                return Err(Skip::Password);
-            }
-            let ctype = el.CurrentControlType().unwrap_or_default();
             let pid = el.CurrentProcessId().unwrap_or(0) as u32;
             let process = process_name(pid);
-            let what = format!("control type {} in {}", ctype.0, if process.is_empty() { "?" } else { &process });
-
-            let value: Option<IUIAutomationValuePattern> =
-                el.GetCurrentPatternAs(UIA_ValuePatternId).ok();
-            let read_only = value
-                .as_ref()
-                .and_then(|v| v.CurrentIsReadOnly().ok())
-                .map(|b| b.as_bool())
-                .unwrap_or(false);
-            if read_only {
-                return Err(Skip::NotEditable(format!("read-only {what}")));
+            let ctype = el.CurrentControlType().unwrap_or_default();
+            match examine(&el, &process, max_chars) {
+                Err(Skip::NotEditable(why)) if is_frame(ctype) => {
+                    // Web views (WhatsApp, Teams, new Outlook) can report only
+                    // their outer frame as focused. Look inside it for the box
+                    // that really has the keyboard.
+                    match self.focused_inside(&el) {
+                        Some(inner) => examine(&inner, &process, max_chars).map_err(|e| match e {
+                            Skip::NotEditable(w) => Skip::NotEditable(format!("{w} (inside {why})")),
+                            other => other,
+                        }),
+                        None => Err(Skip::NotEditable(format!("{why}, and nothing inside it has the keyboard"))),
+                    }
+                }
+                other => other,
             }
-
-            // A text range at the caret (TextPattern2), else the selection (TextPattern).
-            let (caret_range, caret_active) = match caret_range(&el) {
-                Some((r, a)) => (Some(r), a),
-                None => (None, false),
-            };
-            let has_sys_caret = system_caret().is_some();
-            // Edit boxes always count. Rich editors (Windows 11 Notepad, Word, browsers'
-            // rich text areas) often report Document or Custom: they count when they
-            // say their caret is live, or Windows shows a text caret.
-            let editable = ctype == UIA_EditControlTypeId
-                || caret_active
-                || (ctype == UIA_DocumentControlTypeId && (value.is_some() || has_sys_caret));
-            if !editable {
-                return Err(Skip::NotEditable(format!(
-                    "not a text field: {what}, text range {}, caret active {caret_active}, system caret {has_sys_caret}",
-                    caret_range.is_some()
-                )));
-            }
-
-            let before = match &caret_range {
-                Some(r) => text_before(r, max_chars),
-                None => None,
-            }
-            .or_else(|| {
-                let v = value.as_ref()?.CurrentValue().ok()?.to_string();
-                Some(last_chars(&v, max_chars as usize))
-            })
-            .ok_or_else(|| Skip::NotEditable(format!("could not read text from {what}")))?;
-
-            let anchor = if let Some(r) = system_caret() {
-                Anchor::Caret(r)
-            } else if let Some(r) = caret_range.as_ref().and_then(|r| caret_rect_from_range(r)) {
-                Anchor::Caret(r)
-            } else {
-                let b = el.CurrentBoundingRectangle().unwrap_or_default();
-                Anchor::Below(b)
-            };
-
-            Ok(FieldInfo { before, anchor, process, window_title: foreground_title() })
         }
     }
+
+    /// The element inside `frame` that has the keyboard, if any.
+    unsafe fn focused_inside(&self, frame: &IUIAutomationElement) -> Option<IUIAutomationElement> {
+        // The box found last time in this same frame, if it still has the keyboard.
+        if let Some((f, inner)) = self.inner.borrow().as_ref() {
+            if self.same(f, frame) && inner.CurrentHasKeyboardFocus().map(|b| b.as_bool()).unwrap_or(false) {
+                return Some(inner.clone());
+            }
+        }
+        if let Some((f, at)) = self.empty.borrow().as_ref() {
+            if at.elapsed() < EMPTY_FRAME_WAIT && self.same(f, frame) {
+                return None;
+            }
+        }
+        let started = Instant::now();
+        let found = self
+            .uia
+            .CreatePropertyCondition(UIA_HasKeyboardFocusPropertyId, &VARIANT::from(true))
+            .ok()
+            .and_then(|cond| frame.FindFirst(TreeScope_Descendants, &cond).ok())
+            .filter(|f| !self.same(f, frame));
+        let ms = started.elapsed().as_millis();
+        if ms > 250 {
+            crate::config::log(&format!("looking inside a frame for the text box took {ms} ms"));
+        }
+        match found {
+            Some(inner) => {
+                *self.inner.borrow_mut() = Some((frame.clone(), inner.clone()));
+                *self.empty.borrow_mut() = None;
+                Some(inner)
+            }
+            None => {
+                *self.empty.borrow_mut() = Some((frame.clone(), Instant::now()));
+                None
+            }
+        }
+    }
+
+    unsafe fn same(&self, a: &IUIAutomationElement, b: &IUIAutomationElement) -> bool {
+        self.uia.CompareElements(a, b).map(|r| r.as_bool()).unwrap_or(false)
+    }
+}
+
+/// Containers that can hold a web page or web app, where the real text box
+/// may sit further in than the element Windows says is focused.
+fn is_frame(ctype: UIA_CONTROLTYPE_ID) -> bool {
+    ctype == UIA_PaneControlTypeId || ctype == UIA_CustomControlTypeId
+}
+
+/// Reads one element as a text field, or says why it isn't one.
+unsafe fn examine(el: &IUIAutomationElement, process: &str, max_chars: i32) -> Result<FieldInfo, Skip> {
+    if el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false) {
+        return Err(Skip::Password);
+    }
+    let ctype = el.CurrentControlType().unwrap_or_default();
+    let what = format!("control type {} in {}", ctype.0, if process.is_empty() { "?" } else { process });
+
+    let value: Option<IUIAutomationValuePattern> = el.GetCurrentPatternAs(UIA_ValuePatternId).ok();
+    let read_only = value
+        .as_ref()
+        .and_then(|v| v.CurrentIsReadOnly().ok())
+        .map(|b| b.as_bool())
+        .unwrap_or(false);
+    if read_only {
+        return Err(Skip::NotEditable(format!("read-only {what}")));
+    }
+
+    // A text range at the caret (TextPattern2), else the selection (TextPattern).
+    let (caret_range, caret_active) = match caret_range(el) {
+        Some((r, a)) => (Some(r), a),
+        None => (None, false),
+    };
+    let has_sys_caret = system_caret().is_some();
+    // Edit boxes always count. Rich editors (Windows 11 Notepad, Word, browsers'
+    // rich text areas) often report Document or Custom: they count when they
+    // say their caret is live, or Windows shows a text caret. Search boxes on
+    // web pages and browser address bars report ComboBox: they count when you
+    // can type in them (an editable value with text in reach).
+    let editable = ctype == UIA_EditControlTypeId
+        || caret_active
+        || (ctype == UIA_DocumentControlTypeId && (value.is_some() || has_sys_caret))
+        || (ctype == UIA_ComboBoxControlTypeId && value.is_some() && (caret_range.is_some() || has_sys_caret));
+    if !editable {
+        return Err(Skip::NotEditable(format!(
+            "not a text field: {what}, text range {}, caret active {caret_active}, system caret {has_sys_caret}",
+            caret_range.is_some()
+        )));
+    }
+
+    let before = match &caret_range {
+        Some(r) => text_before(r, max_chars),
+        None => None,
+    }
+    .or_else(|| {
+        let v = value.as_ref()?.CurrentValue().ok()?.to_string();
+        Some(last_chars(&v, max_chars as usize))
+    })
+    .ok_or_else(|| Skip::NotEditable(format!("could not read text from {what}")))?;
+
+    let anchor = if let Some(r) = system_caret() {
+        Anchor::Caret(r)
+    } else if let Some(r) = caret_range.as_ref().and_then(|r| caret_rect_from_range(r)) {
+        Anchor::Caret(r)
+    } else {
+        let b = el.CurrentBoundingRectangle().unwrap_or_default();
+        Anchor::Below(b)
+    };
+
+    Ok(FieldInfo { before, anchor, process: process.to_string(), window_title: foreground_title() })
 }
 
 /// Returns the caret range and whether the app says the caret is live there.
