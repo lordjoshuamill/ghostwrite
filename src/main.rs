@@ -19,9 +19,10 @@ mod text;
 mod uia;
 mod update;
 mod net;
+mod emoji;
 mod library;
 
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Mutex, OnceLock, RwLock};
 
@@ -67,6 +68,10 @@ const JOB_QUICK: u8 = 1;
 const JOB_SPELL: u8 = 2;
 /// Check that a typo fix showed up in the app.
 const JOB_FIX_CHECK: u8 = 3;
+/// Rewrite the selection, or the sentence before the caret.
+const JOB_REWRITE: u8 = 4;
+/// "Suggest now": no minimum length, and a reply starter in an empty box.
+const JOB_FORCE: u8 = 5;
 
 const MENU_TOGGLE: usize = 100;
 const MENU_CONFIG: usize = 101;
@@ -74,6 +79,196 @@ const MENU_QUIT: usize = 102;
 const MENU_LOG: usize = 103;
 const MENU_OPEN: usize = 104;
 const MENU_UPDATE: usize = 105;
+const MENU_PAUSE: usize = 106;
+const MENU_THIS_APP: usize = 107;
+/// "Turn back on in ..." for apps that went quiet: this plus the app's place in QUIET_APPS.
+const MENU_QUIET_BASE: usize = 120;
+
+/// The rewrite key was pressed.
+const WM_APP_REWRITE: u32 = WM_APP + 14;
+
+/// Suggestions and fixes are paused until this time (ms since 1970).
+static PAUSE_UNTIL: AtomicU64 = AtomicU64::new(0);
+const PAUSE_MS: u64 = 60 * 60 * 1000;
+/// The app of the last text box read, for "Turn off in ..." in the tray menu.
+static LAST_APP: Mutex<String> = Mutex::new(String::new());
+/// The app the shown suggestion is for, so taking it counts there.
+static LAST_SHOWN_APP: Mutex<String> = Mutex::new(String::new());
+/// Fresh suggestions shown in a row, per app, without any being taken.
+static IGNORED: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
+/// Apps where Ghostwrite went quiet because its suggestions kept being skipped.
+static QUIET_APPS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Skipped suggestions in a row before Ghostwrite goes quiet in an app.
+const QUIET_AFTER: u32 = 25;
+
+/// The keys picked in Shortcuts, kept here so the keyboard hook never waits
+/// on the settings lock.
+static K_WORD: AtomicU8 = AtomicU8::new(KEY_TAB);
+static K_ALL: AtomicU8 = AtomicU8::new(KEY_ABOVE_TAB);
+static K_NOW: AtomicU8 = AtomicU8::new(KEY_CTRL_ABOVE_TAB);
+static K_REWRITE: AtomicU8 = AtomicU8::new(KEY_CTRL_SHIFT_SPACE);
+const KEY_OFF: u8 = 0;
+const KEY_TAB: u8 = 1;
+const KEY_SHIFT_TAB: u8 = 2;
+const KEY_RIGHT: u8 = 3;
+const KEY_ABOVE_TAB: u8 = 4;
+const KEY_END: u8 = 5;
+const KEY_CTRL_ABOVE_TAB: u8 = 6;
+const KEY_CTRL_SPACE: u8 = 7;
+const KEY_ALT_SLASH: u8 = 8;
+const KEY_CTRL_SHIFT_SPACE: u8 = 9;
+const KEY_ALT_SHIFT_R: u8 = 10;
+
+fn key_code(name: &str) -> u8 {
+    match name {
+        "tab" => KEY_TAB,
+        "shift_tab" => KEY_SHIFT_TAB,
+        "right" => KEY_RIGHT,
+        "backtick" => KEY_ABOVE_TAB,
+        "end" => KEY_END,
+        "ctrl_backtick" => KEY_CTRL_ABOVE_TAB,
+        "ctrl_space" => KEY_CTRL_SPACE,
+        "alt_slash" => KEY_ALT_SLASH,
+        "ctrl_shift_space" => KEY_CTRL_SHIFT_SPACE,
+        "alt_shift_r" => KEY_ALT_SHIFT_R,
+        _ => KEY_OFF,
+    }
+}
+
+fn apply_keys(c: &config::Config) {
+    let or = |k: u8, d: u8| if k == KEY_OFF { d } else { k };
+    K_WORD.store(or(key_code(&c.key_take_word), KEY_TAB), Ordering::SeqCst);
+    K_ALL.store(or(key_code(&c.key_take_all), KEY_ABOVE_TAB), Ordering::SeqCst);
+    K_NOW.store(or(key_code(&c.key_suggest_now), KEY_CTRL_ABOVE_TAB), Ordering::SeqCst);
+    K_REWRITE.store(key_code(&c.key_rewrite), Ordering::SeqCst);
+}
+
+/// Whether this key press is `key`, with exactly its modifiers.
+fn is_key(key: u8, vk: u32, above_tab: bool, ctrl: bool, shift: bool, alt: bool) -> bool {
+    let only = |c: bool, s: bool, a: bool| ctrl == c && shift == s && alt == a;
+    match key {
+        KEY_TAB => vk == VK_TAB.0 as u32 && only(false, false, false),
+        KEY_SHIFT_TAB => vk == VK_TAB.0 as u32 && only(false, true, false),
+        KEY_RIGHT => vk == VK_RIGHT.0 as u32 && only(false, false, false),
+        KEY_ABOVE_TAB => above_tab && only(false, false, false),
+        KEY_END => vk == VK_END.0 as u32 && only(false, false, false),
+        KEY_CTRL_ABOVE_TAB => above_tab && only(true, false, false),
+        KEY_CTRL_SPACE => vk == VK_SPACE.0 as u32 && only(true, false, false),
+        KEY_ALT_SLASH => vk == VK_OEM_2.0 as u32 && only(false, false, true),
+        KEY_CTRL_SHIFT_SPACE => vk == VK_SPACE.0 as u32 && only(true, true, false),
+        KEY_ALT_SHIFT_R => vk == 0x52 && only(false, true, true),
+        _ => false,
+    }
+}
+
+/// The small label drawn after a suggestion for the take-a-word key.
+fn word_key_label() -> &'static str {
+    match K_WORD.load(Ordering::SeqCst) {
+        KEY_RIGHT => "\u{2192}",
+        KEY_ABOVE_TAB => "`",
+        _ => "tab",
+    }
+}
+
+/// Which physical key a press is, for swallowing its release too.
+fn swallow_bit(vk: u32, above_tab: bool) -> u32 {
+    if vk == VK_TAB.0 as u32 {
+        SW_TAB
+    } else if above_tab {
+        SW_ABOVE_TAB
+    } else if vk == VK_RIGHT.0 as u32 {
+        SW_RIGHT
+    } else if vk == VK_ESCAPE.0 as u32 {
+        SW_ESC
+    } else if vk == VK_END.0 as u32 {
+        SW_END
+    } else if vk == VK_SPACE.0 as u32 {
+        SW_SPACE
+    } else if vk == VK_OEM_2.0 as u32 {
+        SW_SLASH
+    } else if vk == 0x52 {
+        SW_R
+    } else {
+        0
+    }
+}
+
+fn epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Suggestions are on and not paused from the tray.
+fn active() -> bool {
+    ENABLED.load(Ordering::SeqCst) && epoch_ms() >= PAUSE_UNTIL.load(Ordering::SeqCst)
+}
+
+fn quiet_in(app: &str) -> bool {
+    QUIET_APPS.lock().unwrap().iter().any(|a| a.eq_ignore_ascii_case(app))
+}
+
+/// Counts a fresh suggestion shown in `app`; after QUIET_AFTER in a row with
+/// none taken, Ghostwrite goes quiet there and says so.
+fn count_shown(app: &str) {
+    let n = {
+        let mut v = IGNORED.lock().unwrap();
+        match v.iter_mut().find(|(a, _)| a == app) {
+            Some((_, n)) => {
+                *n += 1;
+                *n
+            }
+            None => {
+                v.push((app.to_string(), 1));
+                1
+            }
+        }
+    };
+    if n >= QUIET_AFTER && cfg().quiet_when_ignored && !quiet_in(app) {
+        QUIET_APPS.lock().unwrap().push(app.to_string());
+        let name = app_label(app);
+        config::log(&format!("went quiet in {app}: the last {QUIET_AFTER} suggestions there were skipped"));
+        notify_later(
+            &format!("Ghostwrite went quiet in {name}"),
+            &format!("You skipped the last {QUIET_AFTER} suggestions there. Turn it back on from the tray menu."),
+        );
+    }
+}
+
+/// A suggestion was taken in `app`: it's wanted there.
+fn count_taken(app: &str) {
+    IGNORED.lock().unwrap().retain(|(a, _)| a != app);
+}
+
+/// "WhatsApp" for "whatsapp.root.exe", or the program name itself.
+fn app_label(exe: &str) -> String {
+    let n = text::friendly_app_name(exe);
+    if n.is_empty() { exe.to_string() } else { n }
+}
+
+/// After the hook keeps an Alt shortcut from the app, a harmless key press
+/// stops the app from opening its menu bar when Alt is let go.
+fn mask_alt() {
+    let inputs: Vec<INPUT> = [false, true]
+        .iter()
+        .map(|&up| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0xE8),
+                    wScan: 0,
+                    dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) },
+                    time: 0,
+                    dwExtraInfo: INJECT_TAG,
+                },
+            },
+        })
+        .collect();
+    unsafe {
+        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
 
 /// The background check found a build to announce (details in UPDATE_READY).
 const WM_APP_UPDATE_READY: u32 = WM_APP + 12;
@@ -110,6 +305,10 @@ const SW_TAB: u32 = 1;
 const SW_ABOVE_TAB: u32 = 2;
 const SW_RIGHT: u32 = 4;
 const SW_ESC: u32 = 8;
+const SW_END: u32 = 16;
+const SW_SPACE: u32 = 32;
+const SW_SLASH: u32 = 64;
+const SW_R: u32 = 128;
 /// How long accept keys stay claimed after taking words, while more is left.
 const CLAIM_MORE_MS: u64 = 1500;
 /// After the last word is taken (or an extra press), how long extra presses are
@@ -197,9 +396,19 @@ fn set_shown(gen: u64, text: String, anchor: uia::Anchor) -> bool {
     }
     st.text = text;
     st.anchor = Some(anchor);
+    st.replace = None;
     st.caret_at_show = uia::system_caret();
     st.fg_at_show = foreground();
     FG_AT_SHOW.store(st.fg_at_show, Ordering::SeqCst);
+    true
+}
+
+/// Like set_shown, for a rewrite shown in a bubble under the line.
+fn set_shown_replace(gen: u64, text: String, anchor: uia::Anchor, replace: Replace) -> bool {
+    if !set_shown(gen, text, anchor) {
+        return false;
+    }
+    state().replace = Some(replace);
     true
 }
 
@@ -213,6 +422,18 @@ struct Shown {
     anchor: Option<uia::Anchor>,
     caret_at_show: Option<RECT>,
     fg_at_show: isize,
+    /// Set when the shown text is a rewrite that replaces text, not a continuation.
+    replace: Option<Replace>,
+}
+
+/// A rewrite waiting to be taken: what it replaces.
+#[derive(Clone)]
+struct Replace {
+    /// The text before the caret to Backspace over; empty when the rewrite
+    /// replaces a selection (typing over a selection replaces it).
+    old: String,
+    /// The key count when it was read, so it's only typed if nothing changed.
+    seq: u64,
 }
 
 fn state() -> std::sync::MutexGuard<'static, Shown> {
@@ -314,6 +535,7 @@ fn main() {
     let first_run = !config::exists();
     let cfg = config::load();
     ENABLED.store(cfg.enabled, Ordering::SeqCst);
+    apply_keys(&cfg);
     CFG.set(RwLock::new(cfg.clone())).ok();
     config::log(&format!("ghostwrite {} starting", system::version()));
     if first_run || opened_by_user {
@@ -395,7 +617,7 @@ fn worker(mut cfg: config::Config, rx: std::sync::mpsc::Receiver<(u64, u8)>) {
             return;
         }
     };
-    let speller = spell::Speller::new();
+    let mut speller = spell::Speller::new(&cfg.spelling);
     match &speller {
         Some(sp) => config::log(&format!("autocorrect ready ({})", sp.language)),
         None => config::log("autocorrect unavailable: Windows has no spelling dictionary here"),
@@ -422,14 +644,19 @@ fn worker(mut cfg: config::Config, rx: std::sync::mpsc::Receiver<(u64, u8)>) {
             verify_fix(&reader);
         }
         // A spelling check never gets skipped; of the rest, only the newest matters.
-        if jobs.iter().any(|j| j.1 == JOB_SPELL) && crate::cfg().autocorrect {
-            if let Some(sp) = &speller {
-                check_spelling(&reader, sp, &crate::cfg());
+        if jobs.iter().any(|j| j.1 == JOB_SPELL) && active() {
+            let now_cfg = crate::cfg();
+            // :fire: and a space becomes 🔥; otherwise, check the word's spelling.
+            let emoji_done = now_cfg.emoji && check_emoji(&reader, &now_cfg);
+            if !emoji_done && now_cfg.autocorrect {
+                if let Some(sp) = &speller {
+                    check_spelling(&reader, sp, &now_cfg);
+                }
             }
         }
         let Some(&(gen, mode)) = jobs.iter().rev().find(|j| j.1 != JOB_SPELL && j.1 != JOB_FIX_CHECK) else { continue };
         let quick = mode == JOB_QUICK;
-        if gen != GENERATION.load(Ordering::SeqCst) || !ENABLED.load(Ordering::SeqCst) {
+        if gen != GENERATION.load(Ordering::SeqCst) || !active() {
             continue;
         }
         // Settings changed in the app window: pick them up.
@@ -446,6 +673,12 @@ fn worker(mut cfg: config::Config, rx: std::sync::mpsc::Receiver<(u64, u8)>) {
             // window also clears what this copy holds. Turning learning off drops it.
             mem = if new_cfg.learning { memory::load() } else { learn::Memory::default() };
             unsaved = 0;
+            if new_cfg.spelling != cfg.spelling {
+                speller = spell::Speller::new(&new_cfg.spelling);
+                if let Some(sp) = &speller {
+                    config::log(&format!("spelling is now {}", sp.language));
+                }
+            }
             cfg = new_cfg;
             llm = llm::Llm::new(cfg.clone());
             if model_changed {
@@ -466,6 +699,15 @@ fn worker(mut cfg: config::Config, rx: std::sync::mpsc::Receiver<(u64, u8)>) {
                 continue;
             }
         };
+        if !info.process.eq_ignore_ascii_case("ghostwrite.exe") {
+            *LAST_APP.lock().unwrap() = info.process.clone();
+        }
+        if mode == JOB_REWRITE {
+            rewrite(&reader, &llm, &info, gen);
+            last_ctx.clear();
+            last_sugg.clear();
+            continue;
+        }
         // Right after Tab, the app may not show the typed words yet. Reading too
         // early made the same suggestion show (and get typed) again, so wait
         // until the field ends with what was just typed.
@@ -508,8 +750,40 @@ fn worker(mut cfg: config::Config, rx: std::sync::mpsc::Receiver<(u64, u8)>) {
             config::log(&format!("no suggestion: {} is on the excluded list", info.process));
             continue;
         }
+        let forced = mode == JOB_FORCE;
+        if quiet_in(&info.process) && !forced {
+            config::log(&format!("no suggestion: Ghostwrite went quiet in {} (turn it back on from the tray)", info.process));
+            continue;
+        }
         let chars = info.before.trim().chars().count();
-        if chars < cfg.min_context_chars {
+        // "Suggest now" in an empty box: an opening line for a reply.
+        if forced && chars == 0 {
+            if !cfg.reply_starter {
+                config::log("no suggestion: the box is empty (reply starters are off)");
+                continue;
+            }
+            let Some(convo) = reader.conversation(1200) else {
+                config::log(&format!("reply starter: no conversation to read in {}", info.process));
+                continue;
+            };
+            let Some(line) = llm.reply(&convo, &info.process) else {
+                config::log(&format!("reply starter: the model returned nothing ({})", info.process));
+                continue;
+            };
+            let line = match &speller {
+                Some(sp) if cfg.spelling == "en-GB" || cfg.spelling == "en-US" => match_spelling(sp, &line),
+                _ => line,
+            };
+            last_ctx.clear();
+            last_sugg.clear();
+            if set_shown(gen, line, info.anchor) {
+                *LAST_SHOWN_APP.lock().unwrap() = info.process.clone();
+                config::log(&format!("reply starter ready ({})", info.process));
+                post(WM_APP_SHOW, gen as usize);
+            }
+            continue;
+        }
+        if chars < cfg.min_context_chars && !forced {
             config::log(&format!("no suggestion: only {chars} characters in the field so far ({})", info.process));
             continue;
         }
@@ -528,12 +802,18 @@ fn worker(mut cfg: config::Config, rx: std::sync::mpsc::Receiver<(u64, u8)>) {
             Vec::new()
         };
         let reused = text::reuse(&last_ctx, &last_sugg, &info.before);
+        let fresh = reused.is_none();
         let sugg = match reused {
             Some(s) => s,
             None => {
                 let Some(s) = llm.complete(&info.before, &info.process, &info.window_title, &examples) else {
                     config::log(&format!("no suggestion: the model returned nothing ({})", info.process));
                     continue;
+                };
+                // The spelling picked in General, for words the model spells the other way.
+                let s = match &speller {
+                    Some(sp) if cfg.spelling == "en-GB" || cfg.spelling == "en-US" => match_spelling(sp, &s),
+                    _ => s,
                 };
                 last_ctx = info.before.clone();
                 last_sugg = s.clone();
@@ -542,6 +822,10 @@ fn worker(mut cfg: config::Config, rx: std::sync::mpsc::Receiver<(u64, u8)>) {
         };
         if sugg.is_empty() || !set_shown(gen, sugg, info.anchor) {
             continue;
+        }
+        *LAST_SHOWN_APP.lock().unwrap() = info.process.clone();
+        if fresh {
+            count_shown(&info.process);
         }
         let place = match info.anchor {
             uia::Anchor::Caret(_) => "at the caret",
@@ -552,6 +836,94 @@ fn worker(mut cfg: config::Config, rx: std::sync::mpsc::Receiver<(u64, u8)>) {
             started.elapsed().as_millis(),
             info.process
         ));
+        post(WM_APP_SHOW, gen as usize);
+    }
+}
+
+/// Respells words of `s` the picked dictionary marks wrong but can fix with
+/// one small change ("color" to "colour" in British English).
+fn match_spelling(sp: &spell::Speller, s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut word = String::new();
+    let flush = |word: &mut String, out: &mut String| {
+        if word.chars().count() >= 4 && word.chars().all(|c| c.is_alphabetic()) && !sp.is_correct(word) {
+            if let Some(fixed) = text::pick_correction(word, &sp.suggest(word)) {
+                if text::edit_distance(&word.to_lowercase(), &fixed.to_lowercase()) <= 2 {
+                    out.push_str(&fixed);
+                    word.clear();
+                    return;
+                }
+            }
+        }
+        out.push_str(word);
+        word.clear();
+    };
+    for ch in s.chars() {
+        if ch.is_alphabetic() {
+            word.push(ch);
+        } else {
+            flush(&mut word, &mut out);
+            out.push(ch);
+        }
+    }
+    flush(&mut word, &mut out);
+    out
+}
+
+/// Replaces a finished :shortcode: before the caret with its emoji. True when
+/// one was found, so the spelling check leaves it alone.
+fn check_emoji(reader: &uia::Reader, cfg: &config::Config) -> bool {
+    let seq = SPELL_SEQ.load(Ordering::SeqCst);
+    let Ok(info) = reader.read(60) else { return false };
+    if cfg.excluded_apps.iter().any(|a| a.eq_ignore_ascii_case(&info.process)) {
+        return false;
+    }
+    let Some((code, emoji, tail)) = emoji::finished_shortcode(&info.before) else { return false };
+    if KEEP_WORDS.lock().unwrap().contains(&code.to_lowercase()) {
+        return true;
+    }
+    *PENDING_FIX.lock().unwrap() = Some(Fix { original: code, corrected: emoji.to_string(), tail, seq });
+    post(WM_APP_CORRECT, 0);
+    true
+}
+
+/// Rewrites the selected text, or the sentence before the caret, and shows
+/// the new version in a bubble under the line. Taking it replaces the old.
+fn rewrite(reader: &uia::Reader, llm: &llm::Llm, info: &uia::FieldInfo, gen: u64) {
+    let seq = KEY_SEQ.load(Ordering::SeqCst);
+    if cfg().excluded_apps.iter().any(|a| a.eq_ignore_ascii_case(&info.process)) {
+        config::log(&format!("rewrite: {} is on the excluded list", info.process));
+        return;
+    }
+    let (source, old) = match reader.selection(600) {
+        Some(sel) => (sel, String::new()),
+        None => match text::last_sentence(&info.before) {
+            Some(sentence) => (sentence.clone(), sentence),
+            None => {
+                config::log(&format!("rewrite: nothing selected and no sentence before the caret ({})", info.process));
+                notify_later("Nothing to rewrite", "Select some text, or put the cursor at the end of a sentence, then try again.");
+                return;
+            }
+        },
+    };
+    if source.chars().count() > 600 {
+        notify_later("That's a lot to rewrite", "Ghostwrite rewrites up to a few sentences at a time. Select less and try again.");
+        return;
+    }
+    let started = std::time::Instant::now();
+    let Some(new) = llm.rewrite(&source) else {
+        config::log(&format!("rewrite: the model had no change ({})", info.process));
+        notify_later("Ghostwrite has no change to suggest", "That text already reads well, or the model didn't answer. Try again in a moment.");
+        return;
+    };
+    let new = text::keep_spacing(&source, &new);
+    // Under the line, in a bubble, so it doesn't cover the text it replaces.
+    let anchor = match info.anchor {
+        uia::Anchor::Caret(r) => uia::Anchor::Below(RECT { left: r.left.saturating_sub(40), top: r.top, right: r.right, bottom: r.bottom }),
+        a => a,
+    };
+    if set_shown_replace(gen, new, anchor, Replace { old, seq }) {
+        config::log(&format!("rewrite ready in {} ms ({})", started.elapsed().as_millis(), info.process));
         post(WM_APP_SHOW, gen as usize);
     }
 }
@@ -690,17 +1062,7 @@ unsafe extern "system" fn kb_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
         // A key whose press we kept from the app: keep its release too, so the
         // app never sees half a key press.
         if up && !ours {
-            let bit = if vk == VK_TAB.0 as u32 {
-                SW_TAB
-            } else if above_tab {
-                SW_ABOVE_TAB
-            } else if vk == VK_RIGHT.0 as u32 {
-                SW_RIGHT
-            } else if vk == VK_ESCAPE.0 as u32 {
-                SW_ESC
-            } else {
-                0
-            };
+            let bit = swallow_bit(vk, above_tab);
             if bit != 0 && swallow_up(bit) {
                 return LRESULT(1);
             }
@@ -713,11 +1075,23 @@ unsafe extern "system" fn kb_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
             let win = key_down(VK_LWIN) || key_down(VK_RWIN);
             let altgr = ctrl && alt;
 
-            if ENABLED.load(Ordering::SeqCst) {
-                // Ctrl + key above Tab: ask for a suggestion right now.
-                if ctrl && !alt && above_tab {
-                    SWALLOWED.fetch_or(SW_ABOVE_TAB, Ordering::SeqCst);
+            if active() {
+                // The "suggest now" key (Ctrl + key above Tab unless changed).
+                if !win && is_key(K_NOW.load(Ordering::SeqCst), vk, above_tab, ctrl, shift, alt) {
+                    SWALLOWED.fetch_or(swallow_bit(vk, above_tab), Ordering::SeqCst);
+                    if alt {
+                        mask_alt();
+                    }
                     post(WM_APP_FORCE, 0);
+                    return LRESULT(1);
+                }
+                // The rewrite key (Ctrl + Shift + Space unless changed).
+                if !win && is_key(K_REWRITE.load(Ordering::SeqCst), vk, above_tab, ctrl, shift, alt) {
+                    SWALLOWED.fetch_or(swallow_bit(vk, above_tab), Ordering::SeqCst);
+                    if alt {
+                        mask_alt();
+                    }
+                    post(WM_APP_REWRITE, 0);
                     return LRESULT(1);
                 }
 
@@ -734,10 +1108,9 @@ unsafe extern "system" fn kb_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
                 let claimed = !visible && same_window && now_ms() < CLAIM_UNTIL.load(Ordering::SeqCst);
 
                 if (showing || claimed) && !alt && !win {
-                    let tab = vk == VK_TAB.0 as u32;
                     let right = vk == VK_RIGHT.0 as u32;
-                    if tab && !ctrl && !shift {
-                        SWALLOWED.fetch_or(SW_TAB, Ordering::SeqCst);
+                    if is_key(K_WORD.load(Ordering::SeqCst), vk, above_tab, ctrl, shift, alt) {
+                        SWALLOWED.fetch_or(swallow_bit(vk, above_tab), Ordering::SeqCst);
                         post(WM_APP_ACCEPT_WORD, 0);
                         return LRESULT(1);
                     }
@@ -746,8 +1119,8 @@ unsafe extern "system" fn kb_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
                         post(WM_APP_ACCEPT_WORD, 1);
                         return LRESULT(1);
                     }
-                    if above_tab && !ctrl && !shift {
-                        SWALLOWED.fetch_or(SW_ABOVE_TAB, Ordering::SeqCst);
+                    if is_key(K_ALL.load(Ordering::SeqCst), vk, above_tab, ctrl, shift, alt) {
+                        SWALLOWED.fetch_or(swallow_bit(vk, above_tab), Ordering::SeqCst);
                         post(WM_APP_ACCEPT_ALL, 0);
                         return LRESULT(1);
                     }
@@ -862,6 +1235,28 @@ fn accept(words: Option<usize>) {
         state().text.clear();
         return;
     }
+    // A rewrite is taken whole, replacing the text it was made from.
+    let replace = state().replace.take();
+    if let Some(rep) = replace {
+        GENERATION.fetch_add(1, Ordering::SeqCst);
+        let new = std::mem::take(&mut state().text);
+        hide();
+        CLAIM_UNTIL.store(now + CLAIM_DONE_MS, Ordering::SeqCst);
+        if rep.seq != KEY_SEQ.load(Ordering::SeqCst) || new.is_empty() {
+            config::log("rewrite: not typed, the text changed since it was made");
+            return;
+        }
+        if rep.old.is_empty() {
+            *ACCEPTED.lock().unwrap() = new.clone();
+            ACCEPT_SEQ.fetch_add(1, Ordering::SeqCst);
+            send_text(&new);
+        } else {
+            retype(&rep.old, &new);
+        }
+        count_taken(&LAST_SHOWN_APP.lock().unwrap());
+        config::log("rewrite: taken");
+        return;
+    }
     let insert = {
         let mut st = state();
         // Anything the worker is still preparing is now out of date.
@@ -890,6 +1285,15 @@ fn accept(words: Option<usize>) {
     ACCEPT_SEQ.fetch_add(1, Ordering::SeqCst);
     send_text(&insert);
     config::add_words(insert.split_whitespace().count() as u64);
+    count_taken(&LAST_SHOWN_APP.lock().unwrap());
+    if !more && cfg().chain {
+        // The whole suggestion is in: ask for the next one straight away
+        // instead of waiting for a pause. The worker waits for the app to
+        // show what was typed before it reads the box.
+        unsafe {
+            SetTimer(overlay(), TIMER_DEBOUNCE, 60, None);
+        }
+    }
     if more {
         // The worker sees the new text, matches it to the old suggestion and
         // shows the rest at the new caret without calling the model.
@@ -905,8 +1309,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     match msg {
         WM_APP_ACTIVITY => {
             KEY_SEQ.fetch_add(1, Ordering::SeqCst);
-            if wparam.0 == 2 && cfg().autocorrect {
+            if wparam.0 == 2 && (cfg().autocorrect || cfg().emoji) {
                 SetTimer(hwnd, TIMER_SPELL, 30, None);
+            }
+            // Typing while a rewrite shows means you're keeping your own text.
+            if state().replace.take().is_some() {
+                hide();
+                state().text.clear();
             }
             let wparam = WPARAM(if wparam.0 == 2 { 1 } else { wparam.0 });
             GENERATION.fetch_add(1, Ordering::SeqCst); // cancel anything in flight
@@ -999,7 +1408,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_APP_FORCE => {
             hide();
-            request_suggestion();
+            send_request(JOB_FORCE);
+            LRESULT(0)
+        }
+        WM_APP_REWRITE => {
+            hide();
+            send_request(JOB_REWRITE);
             LRESULT(0)
         }
         WM_APP_SHOW => {
@@ -1084,6 +1498,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         system::WM_APP_RELOAD => {
             let new_cfg = config::load();
             ENABLED.store(new_cfg.enabled, Ordering::SeqCst);
+            apply_keys(&new_cfg);
             if !new_cfg.enabled {
                 hide();
             }
@@ -1227,7 +1642,7 @@ unsafe fn hint_width(dc: HDC, lk: &Look) -> i32 {
         return 0;
     }
     let old = SelectObject(dc, lk.hint_font);
-    let label: Vec<u16> = "tab".encode_utf16().collect();
+    let label: Vec<u16> = word_key_label().encode_utf16().collect();
     let mut sz = SIZE::default();
     let _ = GetTextExtentPoint32W(dc, &label, &mut sz);
     SelectObject(dc, old);
@@ -1271,7 +1686,7 @@ unsafe fn paint(hwnd: HWND) {
         // A small rounded "tab" key after the text, so it's clear how to take it.
         if lk.key_hint {
             SelectObject(dc, lk.hint_font);
-            let label: Vec<u16> = "tab".encode_utf16().collect();
+            let label: Vec<u16> = word_key_label().encode_utf16().collect();
             let mut hs = SIZE::default();
             let _ = GetTextExtentPoint32W(dc, &label, &mut hs);
             let left = rc.left + pad + size.cx + 8;
@@ -1438,6 +1853,31 @@ unsafe fn tray_menu(hwnd: HWND) {
     }
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, flags, MENU_TOGGLE, w!("Suggestions on"));
+    // Pause for an hour, or resume, and on or off for the app typed in last.
+    let left = PAUSE_UNTIL.load(Ordering::SeqCst).saturating_sub(epoch_ms());
+    let pause_text = if left > 0 {
+        format!("Resume now (paused, {} min left)", left.div_ceil(60_000))
+    } else {
+        "Pause for 1 hour".to_string()
+    };
+    let pause_label: Vec<u16> = pause_text.encode_utf16().chain(std::iter::once(0)).collect();
+    let _ = AppendMenuW(menu, if on { MF_STRING } else { MF_STRING | MF_GRAYED }, MENU_PAUSE, PCWSTR(pause_label.as_ptr()));
+    let last_app = LAST_APP.lock().unwrap().clone();
+    let excluded = cfg().excluded_apps.iter().any(|a| a.eq_ignore_ascii_case(&last_app));
+    let mut app_label_w: Vec<u16> = Vec::new();
+    if !last_app.is_empty() {
+        let t = if excluded { format!("Turn on in {}", app_label(&last_app)) } else { format!("Turn off in {}", app_label(&last_app)) };
+        app_label_w = t.encode_utf16().chain(std::iter::once(0)).collect();
+        let _ = AppendMenuW(menu, MF_STRING, MENU_THIS_APP, PCWSTR(app_label_w.as_ptr()));
+    }
+    let quiet: Vec<String> = QUIET_APPS.lock().unwrap().iter().take(5).cloned().collect();
+    let quiet_labels: Vec<Vec<u16>> = quiet
+        .iter()
+        .map(|a| format!("Turn back on in {} (went quiet)", app_label(a)).encode_utf16().chain(std::iter::once(0)).collect())
+        .collect();
+    for (i, l) in quiet_labels.iter().enumerate() {
+        let _ = AppendMenuW(menu, MF_STRING, MENU_QUIET_BASE + i, PCWSTR(l.as_ptr()));
+    }
     let _ = AppendMenuW(menu, MF_STRING, MENU_CONFIG, w!("Open settings file"));
     let _ = AppendMenuW(menu, MF_STRING, MENU_LOG, w!("Open log file"));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -1448,9 +1888,44 @@ unsafe fn tray_menu(hwnd: HWND) {
     let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, None);
     let _ = DestroyMenu(menu);
     drop(update_label);
-    match cmd.0 as usize {
+    drop(pause_label);
+    drop(app_label_w);
+    drop(quiet_labels);
+    let picked = cmd.0 as usize;
+    if (MENU_QUIET_BASE..MENU_QUIET_BASE + quiet.len()).contains(&picked) {
+        let app = &quiet[picked - MENU_QUIET_BASE];
+        QUIET_APPS.lock().unwrap().retain(|a| a != app);
+        count_taken(app);
+        config::log(&format!("suggestions back on in {app}"));
+        return;
+    }
+    match picked {
         MENU_OPEN => system::open_settings(),
         MENU_UPDATE => start_update(),
+        MENU_PAUSE => {
+            if left > 0 {
+                PAUSE_UNTIL.store(0, Ordering::SeqCst);
+                config::log("resumed from the tray");
+            } else {
+                PAUSE_UNTIL.store(epoch_ms() + PAUSE_MS, Ordering::SeqCst);
+                hide();
+                config::log("paused for an hour from the tray");
+            }
+        }
+        MENU_THIS_APP => {
+            if let Some(c) = CFG.get() {
+                let mut c = c.write().unwrap();
+                if excluded {
+                    c.excluded_apps.retain(|a| !a.eq_ignore_ascii_case(&last_app));
+                } else {
+                    c.excluded_apps.push(last_app.to_lowercase());
+                    hide();
+                }
+                config::save(&c);
+            }
+            CFG_VERSION.fetch_add(1, Ordering::SeqCst);
+            config::log(&format!("{} {} from the tray", if excluded { "turned on in" } else { "turned off in" }, last_app));
+        }
         MENU_TOGGLE => {
             ENABLED.store(!on, Ordering::SeqCst);
             hide();

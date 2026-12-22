@@ -18,7 +18,12 @@
 ## What it does
 
 - **Suggests as you type:** pause for a moment and grey text appears after your caret. Tab takes the next word (or 2 or 3, your choice), Ctrl + Right arrow takes one word, the key above Tab takes it all, Esc hides it.
-- **Fixes typos:** finish a word and a clear typo is corrected. Backspace straight after puts your word back.
+- **Fixes typos:** finish a word and a clear typo is corrected, in British or American English if you pick one. Backspace straight after puts your word back.
+- **Rewrites:** select text (or stop at the end of a sentence), press Ctrl + Shift + Space, and a cleaner version appears in a bubble to take or skip.
+- **Reply starters:** press Ctrl + ` in an empty chat box and Ghostwrite drafts an opening line from the messages on screen.
+- **Emoji shortcuts:** :fire: and a space becomes 🔥.
+- **Stays out of your way:** pause for an hour or turn it off in one app from the tray, and it goes quiet by itself in an app where you keep skipping its suggestions.
+- **Your own keys:** pick the keys that take a word, take everything, suggest now and rewrite.
 - **Sounds like you:** an optional note about you, notes for single apps, and opt-in learning that stays encrypted on your PC.
 - **A model library in the app:** hand-picked small open models and a search of Hugging Face, with pause, resume and cancel for downloads.
 - **Private:** no account, no cloud, no tracking. Password boxes are skipped.
@@ -144,8 +149,8 @@ To update, click the **Ghostwrite build N is ready** notification, choose **Inst
 - **You:** a short note about you that every suggestion gets, notes for single apps (like "Reply in English" for WhatsApp), and learning: when turned on, it keeps sentences you finish, encrypted with your Windows account, and shows the model a few similar ones. "Forget what it learned" deletes them.
 - **Apps:** turn Ghostwrite off in chosen apps (pick from open apps or type a name)
 - **Model:** pick or delete a downloaded model; a library of hand-picked open models and a Hugging Face search, with pause, resume and cancel; and wait time, suggestion length and creativity
-- **Shortcuts:** the keys, and how many words each Tab takes
-- **General:** appearance, start with Windows, typo fixing, the welcome tour, updates, the log and settings files, privacy note
+- **Shortcuts:** pick your keys, how many words each press takes, and the typing extras (next suggestion right away, reply starters, going quiet, emoji)
+- **General:** appearance, start with Windows, typo fixing and spelling, the welcome tour, updates, the log and settings files, privacy note
 
 
 **Using it:** open Notepad, type a sentence, then pause. Grey text appears after the caret.
@@ -153,8 +158,11 @@ To update, click the **Ghostwrite build N is ready** notification, choose **Inst
 - **Ctrl + Right arrow**: accept one word
 - **` (key above Tab)**: accept the whole suggestion
 - **Esc**: dismiss
-- **Ctrl + `**: ask for a suggestion now
+- **Ctrl + `**: ask for a suggestion now (in an empty chat box: a reply starter)
+- **Ctrl + Shift + Space**: rewrite the selection, or the sentence before the caret
 - **Esc, then Tab**: a normal Tab while grey text is showing
+
+All of these except Ctrl + Right arrow and Esc can be changed in Shortcuts.
 
 Settings: tray icon, "Open settings file". Restart Ghostwrite after editing. File: `%APPDATA%\Ghostwrite\config.json`. Errors are logged to `ghostwrite.log` in the same folder (typed text is never logged).
 

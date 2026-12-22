@@ -361,6 +361,38 @@ pub fn pick_correction(word: &str, suggestions: &[String]) -> Option<String> {
     Some(out)
 }
 
+// --------------------------------------------------------------- rewrite ---
+
+/// The sentence just before the caret, with any spaces after it, for
+/// rewriting when nothing is selected: "Hi. i cant come tomorow " ->
+/// "i cant come tomorow ". None when there is no sentence there.
+pub fn last_sentence(before: &str) -> Option<String> {
+    let body = before.trim_end_matches([' ', '\t']);
+    if body.trim().is_empty() || body.ends_with('\n') {
+        return None;
+    }
+    // Skip the full stop (or ! or ?) that ends the sentence itself.
+    let core = body.trim_end_matches(['.', '!', '?']);
+    let start = core
+        .char_indices()
+        .rev()
+        .find(|(_, c)| matches!(c, '.' | '!' | '?' | '\n'))
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or(0);
+    let sentence = before[start..].trim_start_matches([' ', '\t']);
+    if sentence.split_whitespace().count() < 2 {
+        return None;
+    }
+    Some(sentence.to_string())
+}
+
+/// Puts the original's leading and trailing spaces around a rewritten sentence.
+pub fn keep_spacing(original: &str, rewritten: &str) -> String {
+    let lead: String = original.chars().take_while(|c| c.is_whitespace()).collect();
+    let trail: String = original.chars().rev().take_while(|c| c.is_whitespace()).collect::<Vec<_>>().into_iter().rev().collect();
+    format!("{lead}{}{trail}", rewritten.trim())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -482,5 +514,16 @@ mod tests {
         assert_eq!(pick_correction("alot", &s(&["a lot"])), None);
         assert_eq!(pick_correction("wierd", &s(&[])), None);
         assert_eq!(edit_distance("teh", "the"), 1);
+    }
+
+    #[test]
+    fn finds_the_sentence_to_rewrite() {
+        assert_eq!(super::last_sentence("Hi Sam. i cant come tomorow ").as_deref(), Some("i cant come tomorow "));
+        assert_eq!(super::last_sentence("i cant come tomorow.").as_deref(), Some("i cant come tomorow."));
+        assert_eq!(super::last_sentence("First one! Second one? ").as_deref(), Some("Second one? "));
+        assert_eq!(super::last_sentence("Line one\nthis is two").as_deref(), Some("this is two"));
+        assert_eq!(super::last_sentence("Hello."), None);
+        assert_eq!(super::last_sentence("   "), None);
+        assert_eq!(super::keep_spacing("i cant come ", " I can't come."), "I can't come. ");
     }
 }

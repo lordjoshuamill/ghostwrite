@@ -110,6 +110,85 @@ impl Reader {
         }
     }
 
+    /// The element that has the keyboard, looking inside web view frames.
+    unsafe fn focused_field(&self) -> Option<IUIAutomationElement> {
+        let el = self.uia.GetFocusedElement().ok()?;
+        let ctype = el.CurrentControlType().unwrap_or_default();
+        if is_frame(ctype) && el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).is_err() {
+            if let Some(inner) = self.focused_inside(&el) {
+                return Some(inner);
+            }
+        }
+        Some(el)
+    }
+
+    /// The text selected in the focused field, if any (up to `max_chars`).
+    pub fn selection(&self, max_chars: i32) -> Option<String> {
+        unsafe {
+            let el = self.focused_field()?;
+            if el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false) {
+                return None;
+            }
+            let tp = el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).ok()?;
+            let sel = tp.GetSelection().ok()?;
+            if sel.Length().ok()? < 1 {
+                return None;
+            }
+            let r = sel.GetElement(0).ok()?;
+            let t = r.GetText(max_chars).ok()?.to_string();
+            if t.trim().is_empty() {
+                None
+            } else {
+                Some(t)
+            }
+        }
+    }
+
+    /// The text shown in the front window, newest last, for a reply starter:
+    /// the names of its text pieces (chat bubbles are usually these), up to
+    /// `max_chars` from the end. Never includes the box being typed in.
+    pub fn conversation(&self, max_chars: usize) -> Option<String> {
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            let root = self.uia.ElementFromHandle(hwnd).ok()?;
+            let cond = self
+                .uia
+                .CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_TextControlTypeId.0))
+                .ok()?;
+            let started = Instant::now();
+            let all = root.FindAll(TreeScope_Descendants, &cond).ok()?;
+            let n = all.Length().unwrap_or(0);
+            let mut pieces: Vec<String> = Vec::new();
+            let mut total = 0usize;
+            // From the bottom up, so the newest messages are kept.
+            for i in (0..n).rev() {
+                let Ok(e) = all.GetElement(i) else { continue };
+                let name = e.CurrentName().map(|b| b.to_string()).unwrap_or_default();
+                let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+                if name.chars().count() < 2 || pieces.last() == Some(&name) {
+                    continue;
+                }
+                total += name.chars().count() + 1;
+                pieces.push(name);
+                if total >= max_chars || pieces.len() >= 40 {
+                    break;
+                }
+            }
+            let ms = started.elapsed().as_millis();
+            if ms > 400 {
+                crate::config::log(&format!("reading the conversation took {ms} ms"));
+            }
+            pieces.reverse();
+            let text = pieces.join("\n");
+            let text: String = text.chars().rev().take(max_chars).collect::<Vec<_>>().into_iter().rev().collect();
+            if text.trim().is_empty() {
+                None
+            } else {
+                Some(text)
+            }
+        }
+    }
+
     /// The element inside `frame` that has the keyboard, if any.
     unsafe fn focused_inside(&self, frame: &IUIAutomationElement) -> Option<IUIAutomationElement> {
         // The box found last time in this same frame, if it still has the keyboard.
