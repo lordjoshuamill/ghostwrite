@@ -1443,36 +1443,95 @@ impl App {
     }
 
     fn shortcuts(&mut self, ui: &mut egui::Ui) {
-        page_header(ui, "Shortcuts", "These work while grey text is showing. Otherwise your keys behave as usual.");
+        page_header(ui, "Shortcuts", "Pick the keys you like. The take and hide keys only work while grey text is showing; otherwise your keys behave as usual.");
         let n = self.cfg.tab_words.clamp(1, 3);
         let tab_what = match n {
             1 => "Take the next word",
             2 => "Take the next 2 words",
             _ => "Take the next 3 words",
         };
+        // (setting value, label shown) for each choice.
+        const WORD: &[(&str, &str)] = &[("tab", "Tab"), ("right", "Right arrow"), ("backtick", "` (above Tab)")];
+        const ALL: &[(&str, &str)] = &[("backtick", "` (above Tab)"), ("shift_tab", "Shift + Tab"), ("end", "End")];
+        const NOW: &[(&str, &str)] = &[("ctrl_backtick", "Ctrl + `"), ("ctrl_space", "Ctrl + Space"), ("alt_slash", "Alt + /")];
+        const REWRITE: &[(&str, &str)] = &[("ctrl_shift_space", "Ctrl + Shift + Space"), ("alt_shift_r", "Alt + Shift + R"), ("off", "Off")];
+        fn picker(ui: &mut egui::Ui, id: &str, value: &mut String, choices: &[(&str, &str)]) {
+            let current = choices.iter().find(|(v, _)| v == value).map(|(_, l)| *l).unwrap_or(choices[0].1);
+            let items: Vec<String> = choices.iter().map(|(_, l)| l.to_string()).collect();
+            if let Some(i) = dropdown(ui, id, current, &items, 190.0) {
+                *value = choices[i].0.to_string();
+            }
+        }
         group(ui, |ui| {
-            let rows: [(&str, &[&str]); 7] = [
-                (tab_what, &["Tab"]),
+            row(ui, tab_what, "", |ui| picker(ui, "key-word", &mut self.cfg.key_take_word, WORD));
+            divider(ui);
+            row(ui, "Take the whole suggestion", "", |ui| picker(ui, "key-all", &mut self.cfg.key_take_all, ALL));
+            divider(ui);
+            row(ui, "Suggest now, without waiting", "In an empty chat box, this drafts the start of a reply.", |ui| {
+                picker(ui, "key-now", &mut self.cfg.key_suggest_now, NOW)
+            });
+            divider(ui);
+            row(ui, "Rewrite", "Select text, or stop at the end of a sentence, and press this. Take the new version with your take key.", |ui| {
+                picker(ui, "key-rewrite", &mut self.cfg.key_rewrite, REWRITE)
+            });
+            divider(ui);
+            let fixed: [(&str, &[&str]); 3] = [
                 ("Take one word at a time", &["Ctrl", "\u{2192}"]),
-                ("Take the whole suggestion", &["`"]),
                 ("Hide the suggestion", &["Esc"]),
-                ("Suggest now, without waiting", &["Ctrl", "`"]),
-                ("A normal Tab: Esc first, then Tab", &["Esc", "Tab"]),
                 ("Hide by clicking", &["Click"]),
             ];
-            for (k, (what, keys)) in rows.iter().enumerate() {
+            for (k, (what, keys)) in fixed.iter().enumerate() {
                 row(ui, what, "", |ui| {
                     for key in keys.iter().rev() {
                         keycap(ui, key);
                     }
                 });
-                if k + 1 < rows.len() {
+                if k + 1 < fixed.len() {
                     divider(ui);
                 }
             }
         });
+        // One key can't do two jobs.
+        if self.cfg.key_take_word == self.cfg.key_take_all {
+            self.cfg.key_take_all = if self.cfg.key_take_word == "backtick" { "shift_tab".into() } else { "backtick".into() };
+        }
         ui.add_space(8.0);
-        ui.label(small_muted("` is the key above Tab, left of 1. Tab presses right after you take words stay in Ghostwrite for a moment, so pressing Tab quickly never jumps to another box or app. Changing these keys is planned for a later version."));
+        ui.label(small_muted("` is the key above Tab, left of 1. Presses of your take key right after you take words stay in Ghostwrite for a moment, so pressing it quickly never jumps to another box or app. For a normal Tab while grey text shows, press Esc first."));
+
+        section(ui, "Typing");
+        group(ui, |ui| {
+            switch_row_icon(
+                ui,
+                Icon::Bolt,
+                "Next suggestion right away",
+                "After you take a whole suggestion, the next one appears without waiting for a pause.",
+                &mut self.cfg.chain,
+            );
+            divider(ui);
+            switch_row_icon(
+                ui,
+                Icon::Note,
+                "Reply starters",
+                "Press Suggest now in an empty chat box and Ghostwrite drafts an opening line from the messages on screen.",
+                &mut self.cfg.reply_starter,
+            );
+            divider(ui);
+            switch_row_icon(
+                ui,
+                Icon::Moon,
+                "Go quiet where I keep skipping",
+                "After 25 skipped suggestions in a row in one app, Ghostwrite stops there until you turn it back on from the tray.",
+                &mut self.cfg.quiet_when_ignored,
+            );
+            divider(ui);
+            switch_row_icon(
+                ui,
+                Icon::Sparkle,
+                "Emoji shortcuts",
+                "Type :fire: or :thumbsup: and a space, and it becomes the emoji. Backspace straight after puts the text back.",
+                &mut self.cfg.emoji,
+            );
+        });
 
         section(ui, "Tab");
         group(ui, |ui| {
@@ -1486,7 +1545,7 @@ impl App {
 
         section(ui, "Look");
         group(ui, |ui| {
-            switch_row_icon(ui, Icon::Keyboard, "Show the Tab key", "A small \"tab\" key after each suggestion, as a reminder of how to take it.", &mut self.cfg.key_hint);
+            switch_row_icon(ui, Icon::Keyboard, "Show the take key", "A small key after each suggestion, as a reminder of how to take it.", &mut self.cfg.key_hint);
         });
     }
 
@@ -1561,6 +1620,15 @@ impl App {
                     switch(ui, &mut self.cfg.autocorrect);
                 },
             );
+            divider(ui);
+            row_icon(ui, Icon::Globe, "Spelling", "Used for typo fixes and suggestions. British English turns color into colour.", |ui| {
+                const SPELL: &[(&str, &str)] = &[("system", "Windows language"), ("en-GB", "British English"), ("en-US", "American English")];
+                let current = SPELL.iter().find(|(v, _)| *v == self.cfg.spelling).map(|(_, l)| *l).unwrap_or(SPELL[0].1);
+                let items: Vec<String> = SPELL.iter().map(|(_, l)| l.to_string()).collect();
+                if let Some(i) = dropdown(ui, "spelling", current, &items, 190.0) {
+                    self.cfg.spelling = SPELL[i].0.to_string();
+                }
+            });
             divider(ui);
             if nav_row(ui, Icon::Info, "Welcome tour", "The short introduction from your first day.").clicked() {
                 self.welcome = Some(0);

@@ -111,7 +111,8 @@ impl Llm {
     /// A suggestion for the text before the caret, typed in `app_exe` under `window_title`.
     pub fn complete(&self, before_caret: &str, app_exe: &str, window_title: &str, examples: &[String]) -> Option<String> {
         let app_note = self.cfg.note_for(app_exe);
-        let extras = crate::text::Extras { about_you: &self.cfg.about_you, app_note: &app_note, examples };
+        let about = self.about_with_spelling();
+        let extras = crate::text::Extras { about_you: &about, app_note: &app_note, examples };
         let prompt = crate::text::build_prompt(app_exe, window_title, before_caret, self.cfg.app_context, &extras);
         let raw = self.generate(&prompt)?;
         let cleaned = crate::text::clean(before_caret, &raw, self.cfg.max_words)?;
@@ -122,10 +123,77 @@ impl Llm {
         polished
     }
 
-    /// Streams the model's answer and stops as soon as there is enough for a
-    /// suggestion (a line break, or one word more than we show). Closing the
-    /// stream early tells Ollama to stop, which keeps slow PCs responsive.
+    /// What the person wrote about themselves, plus the spelling they picked.
+    fn about_with_spelling(&self) -> String {
+        let mut about = self.cfg.about_you.trim().to_string();
+        let spelling = match self.cfg.spelling.as_str() {
+            "en-GB" => "Writes in British English.",
+            "en-US" => "Writes in American English.",
+            _ => "",
+        };
+        if !spelling.is_empty() {
+            if !about.is_empty() {
+                about.push(' ');
+            }
+            about.push_str(spelling);
+        }
+        about
+    }
+
+    /// A clearer version of `text`, keeping its meaning and the writer's voice.
+    /// Base models follow examples better than orders, so the prompt shows two.
+    pub fn rewrite(&self, text: &str) -> Option<String> {
+        let english = match self.cfg.spelling.as_str() {
+            "en-GB" => " in British English",
+            "en-US" => " in American English",
+            _ => "",
+        };
+        let src = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let prompt = format!(
+            "Each message is rewritten{english} to read clearly and correctly, keeping its meaning, length and tone.\n\n\
+             Original: i cant make it tomorow, can we do friday insted\n\
+             Rewritten: I can't make it tomorrow. Can we do Friday instead?\n\n\
+             Original: thanks for sending the files i will look at them and get back to you soon as possible\n\
+             Rewritten: Thanks for sending the files. I'll look at them and get back to you as soon as possible.\n\n\
+             Original: {src}\n\
+             Rewritten:"
+        );
+        let words = src.split_whitespace().count();
+        let raw = self.generate_opts(&prompt, (words as u32 * 3).clamp(16, 160), words * 2 + 6)?;
+        let line = raw.split(['\n', '\r']).next().unwrap_or("").trim().to_string();
+        if line.is_empty() || line.eq_ignore_ascii_case(&src) {
+            return None;
+        }
+        Some(line)
+    }
+
+    /// An opening line for a reply, from the conversation visible in the window.
+    pub fn reply(&self, conversation: &str, app_exe: &str) -> Option<String> {
+        let app = crate::text::friendly_app_name(app_exe);
+        let place = if app.is_empty() { String::new() } else { format!(" in {app}") };
+        let about = self.about_with_spelling();
+        let mut prompt = String::new();
+        if !about.is_empty() {
+            prompt.push_str(&format!("About the writer: {about}\n\n"));
+        }
+        prompt.push_str(&format!("A conversation{place}. The latest messages:\n{}\n\nThe writer's reply:", conversation.trim()));
+        let raw = self.generate_opts(&prompt, 32, 18)?;
+        let line = raw.split(['\n', '\r']).next().unwrap_or("").trim().trim_matches('"').trim().to_string();
+        if line.is_empty() {
+            None
+        } else {
+            Some(line)
+        }
+    }
+
     fn generate(&self, prompt: &str) -> Option<String> {
+        self.generate_opts(prompt, self.cfg.max_tokens, self.cfg.max_words)
+    }
+
+    /// Streams the model's answer and stops as soon as there is enough for a
+    /// suggestion (a line break, or one word more than `max_words`). Closing the
+    /// stream early tells Ollama to stop, which keeps slow PCs responsive.
+    fn generate_opts(&self, prompt: &str, num_predict: u32, max_words: usize) -> Option<String> {
         use std::io::BufRead;
         if RECOVERING.load(Ordering::SeqCst) || epoch_ms() < PAUSED_UNTIL.load(Ordering::SeqCst) {
             return None;
@@ -139,7 +207,7 @@ impl Llm {
             "stream": true,
             "keep_alive": KEEP_ALIVE,
             "options": {
-                "num_predict": self.cfg.max_tokens,
+                "num_predict": num_predict,
                 "num_ctx": NUM_CTX,
                 "temperature": self.cfg.temperature,
                 "top_p": 0.9,
@@ -195,7 +263,7 @@ impl Llm {
                 }
                 out.push_str(piece);
             }
-            let enough = out.contains('\n') || out.split_whitespace().count() > self.cfg.max_words;
+            let enough = out.contains('\n') || out.split_whitespace().count() > max_words;
             if enough || v["done"].as_bool() == Some(true) {
                 break;
             }

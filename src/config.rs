@@ -51,6 +51,26 @@ pub struct Config {
     /// Look for a new build every few hours from the tray and say so with a
     /// Windows notification.
     pub auto_update: bool,
+    /// Key that takes the next word(s): "tab", "right" or "backtick".
+    pub key_take_word: String,
+    /// Key that takes the whole suggestion: "backtick", "shift_tab" or "end".
+    pub key_take_all: String,
+    /// Asks for a suggestion right away (and a reply starter in an empty box):
+    /// "ctrl_backtick", "ctrl_space" or "alt_slash".
+    pub key_suggest_now: String,
+    /// Rewrites the selected text, or the sentence before the caret:
+    /// "ctrl_shift_space", "alt_shift_r" or "off".
+    pub key_rewrite: String,
+    /// After you take a whole suggestion, the next one comes straight away.
+    pub chain: bool,
+    /// Stop suggesting in an app where the last suggestions were all skipped.
+    pub quiet_when_ignored: bool,
+    /// :fire: and a space becomes 🔥.
+    pub emoji: bool,
+    /// Suggest now in an empty chat box drafts an opening line for a reply.
+    pub reply_starter: bool,
+    /// Spelling for typo fixes and suggestions: "system", "en-GB" or "en-US".
+    pub spelling: String,
 }
 
 impl Default for Config {
@@ -88,6 +108,15 @@ impl Default for Config {
             tab_words: 1,
             onboarded: false,
             auto_update: true,
+            key_take_word: "tab".into(),
+            key_take_all: "backtick".into(),
+            key_suggest_now: "ctrl_backtick".into(),
+            key_rewrite: "ctrl_shift_space".into(),
+            chain: true,
+            quiet_when_ignored: true,
+            emoji: true,
+            reply_starter: true,
+            spelling: "system".into(),
         }
     }
 }
@@ -186,6 +215,11 @@ fn migrate(mut c: Config) -> Config {
         c.debounce_ms = 100;
     }
     c.tab_words = c.tab_words.clamp(1, 3);
+    // One key can't do two jobs: if both pick the key above Tab, the whole
+    // suggestion moves to Shift + Tab.
+    if c.key_take_word == c.key_take_all {
+        c.key_take_all = if c.key_take_word == "backtick" { "shift_tab".into() } else { "backtick".into() };
+    }
     c
 }
 

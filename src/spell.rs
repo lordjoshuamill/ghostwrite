@@ -11,15 +11,17 @@ pub struct Speller {
 }
 
 impl Speller {
-    /// A checker for the PC's language, or British or American English when
-    /// Windows has no dictionary for it. COM must already be set up on this thread.
-    pub fn new() -> Option<Self> {
+    /// A checker for `wanted` ("en-GB", "en-US"), else the PC's language, else
+    /// British or American English when Windows has no dictionary for it.
+    /// "system" or "" means the PC's language. COM must already be set up on this thread.
+    pub fn new(wanted: &str) -> Option<Self> {
         unsafe {
             let factory: ISpellCheckerFactory = CoCreateInstance(&SpellCheckerFactory, None, CLSCTX_INPROC_SERVER).ok()?;
             let mut buf = [0u16; 85];
             let n = GetUserDefaultLocaleName(&mut buf);
             let mine = if n > 1 { String::from_utf16_lossy(&buf[..(n - 1) as usize]) } else { String::new() };
-            for lang in [mine.as_str(), "en-GB", "en-US"] {
+            let wanted = if wanted == "system" { "" } else { wanted };
+            for lang in [wanted, mine.as_str(), "en-GB", "en-US"] {
                 if lang.is_empty() {
                     continue;
                 }
