@@ -1609,6 +1609,14 @@ impl App {
                 progress(ui, d);
                 ui.add_space(12.0);
             }
+            divider(ui);
+            switch_row_icon(
+                ui,
+                Icon::Refresh,
+                "Check for updates on its own",
+                "Every few hours Ghostwrite looks for a new build and tells you with a Windows notification. Click it to install.",
+                &mut self.cfg.auto_update,
+            );
             if check {
                 self.check_for_update(&ctx, false);
             }

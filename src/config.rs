@@ -48,6 +48,9 @@ pub struct Config {
     pub tab_words: usize,
     /// The welcome walkthrough has been finished or skipped.
     pub onboarded: bool,
+    /// Look for a new build every few hours from the tray and say so with a
+    /// Windows notification.
+    pub auto_update: bool,
 }
 
 impl Default for Config {
@@ -84,6 +87,7 @@ impl Default for Config {
             key_hint: true,
             tab_words: 1,
             onboarded: false,
+            auto_update: true,
         }
     }
 }

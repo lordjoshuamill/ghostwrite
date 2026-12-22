@@ -73,6 +73,23 @@ const MENU_CONFIG: usize = 101;
 const MENU_QUIT: usize = 102;
 const MENU_LOG: usize = 103;
 const MENU_OPEN: usize = 104;
+const MENU_UPDATE: usize = 105;
+
+/// The background check found a build to announce (details in UPDATE_READY).
+const WM_APP_UPDATE_READY: u32 = WM_APP + 12;
+/// Show the notification waiting in NOTE (sent from other threads).
+const WM_APP_NOTE: u32 = WM_APP + 13;
+/// Sent by the tray icon when its notification is clicked.
+const NIN_BALLOON_USER_CLICK: u32 = WM_USER + 5;
+
+/// A newer build the background check found, offered in the tray menu.
+static UPDATE_READY: Mutex<Option<update::Release>> = Mutex::new(None);
+/// The last notification shown was the "new build" one, so a click on it installs.
+static UPDATE_BALLOON: AtomicBool = AtomicBool::new(false);
+/// An update is downloading or installing from the tray.
+static UPDATING: AtomicBool = AtomicBool::new(false);
+/// A notification for the main thread to show: title and body.
+static NOTE: Mutex<Option<(String, String)>> = Mutex::new(None);
 
 /// Tag on our own injected keystrokes so the hook can tell them apart.
 const INJECT_TAG: usize = 0x4757_5254; // "GWRT"
@@ -352,6 +369,7 @@ fn main() {
             n => format!("Tab takes the next {n} words."),
         };
         notify(hwnd, "Ghostwrite is running", &format!("Type in any app and pause. {tab_says}"));
+        std::thread::spawn(update_watch);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -1029,10 +1047,33 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_APP_TRAY => {
             let ev = (lparam.0 & 0xFFFF) as u32;
-            if ev == WM_LBUTTONUP {
+            if ev == NIN_BALLOON_USER_CLICK {
+                if UPDATE_BALLOON.load(Ordering::SeqCst) {
+                    config::log("update: notification clicked");
+                    start_update();
+                }
+            } else if ev == WM_LBUTTONUP {
                 system::open_settings();
             } else if ev == WM_RBUTTONUP {
                 tray_menu(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_APP_UPDATE_READY => {
+            let found = UPDATE_READY.lock().unwrap().clone();
+            if let Some(rel) = found {
+                notify(
+                    hwnd,
+                    &format!("Ghostwrite build {} is ready", rel.build),
+                    "Click here to install it, or use Install update in the tray menu. Your settings stay.",
+                );
+                UPDATE_BALLOON.store(true, Ordering::SeqCst);
+            }
+            LRESULT(0)
+        }
+        WM_APP_NOTE => {
+            if let Some((title, body)) = NOTE.lock().unwrap().take() {
+                notify(hwnd, &title, &body);
             }
             LRESULT(0)
         }
@@ -1290,6 +1331,90 @@ unsafe fn notify(hwnd: HWND, title: &str, body: &str) {
     nid.szInfo[..b.len()].copy_from_slice(&b);
     nid.dwInfoFlags = NIIF_INFO;
     let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    // Any newer notification replaces the update one, so a click on it no
+    // longer means "install". The update notification sets this back after.
+    UPDATE_BALLOON.store(false, Ordering::SeqCst);
+}
+
+/// Asks the main thread to show a notification, from any thread.
+fn notify_later(title: &str, body: &str) {
+    *NOTE.lock().unwrap() = Some((title.to_string(), body.to_string()));
+    post(WM_APP_NOTE, 0);
+}
+
+/// Runs for as long as Ghostwrite does: every few hours, when the setting is
+/// on, asks GitHub for the newest build and announces it once.
+fn update_watch() {
+    use std::time::{Duration, SystemTime};
+    let mut next = SystemTime::now() + Duration::from_secs(update::BACKGROUND_FIRST_SECS);
+    loop {
+        // Short naps against the wall clock, so a PC that slept past the
+        // check time looks soon after it wakes.
+        std::thread::sleep(Duration::from_secs(30));
+        if SystemTime::now() < next {
+            continue;
+        }
+        next = SystemTime::now() + Duration::from_secs(update::BACKGROUND_EVERY_SECS);
+        if !cfg().auto_update || UPDATING.load(Ordering::SeqCst) {
+            continue;
+        }
+        match update::check() {
+            Ok(Some(rel)) => {
+                let notified = update::notified_build();
+                let fresh = update::should_notify(rel.build, update::current_build(), notified);
+                config::log(&format!(
+                    "update check: build {} is out (this is build {}){}",
+                    rel.build,
+                    update::current_build(),
+                    if fresh { "" } else { ", already announced" }
+                ));
+                *UPDATE_READY.lock().unwrap() = Some(rel.clone());
+                if fresh {
+                    update::set_notified_build(rel.build);
+                    post(WM_APP_UPDATE_READY, 0);
+                }
+            }
+            Ok(None) => config::log(&format!("update check: build {} is the newest", update::current_build())),
+            // A quiet failure: the next check is in a few hours anyway.
+            Err(e) => config::log(&format!("update check failed: {e}")),
+        }
+    }
+}
+
+/// Downloads and installs the newest build from the tray, without the app
+/// window. The new copy replaces this one and reopens Ghostwrite.
+fn start_update() {
+    if UPDATING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(|| {
+        let found = UPDATE_READY.lock().unwrap().clone();
+        let rel = match found {
+            Some(r) => Ok(Some(r)),
+            None => update::check(),
+        };
+        let res = match rel {
+            Ok(Some(rel)) => {
+                config::log(&format!("update: downloading build {} from the tray", rel.build));
+                notify_later(
+                    "Updating Ghostwrite",
+                    &format!("Downloading build {}. Ghostwrite reopens by itself when it's done.", rel.build),
+                );
+                update::download(&rel, |_| {}).and_then(|path| update::install(&path))
+            }
+            Ok(None) => {
+                notify_later("Ghostwrite is up to date", "You already have the newest build.");
+                Ok(())
+            }
+            Err(e) => Err(e),
+        };
+        if let Err(e) = res {
+            config::log(&format!("update from the tray failed: {e}"));
+            notify_later("Ghostwrite couldn't update", &format!("{e}. You can try again from the tray menu."));
+            UPDATING.store(false, Ordering::SeqCst);
+        }
+        // On success the new copy closes this one while it installs.
+    });
 }
 
 unsafe fn remove_tray(hwnd: HWND) {
@@ -1302,6 +1427,15 @@ unsafe fn tray_menu(hwnd: HWND) {
     let on = ENABLED.load(Ordering::SeqCst);
     let flags = if on { MF_STRING | MF_CHECKED } else { MF_STRING };
     let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN, w!("Open Ghostwrite"));
+    let ready = UPDATE_READY.lock().unwrap().clone().filter(|r| r.build > update::current_build());
+    let mut update_label: Vec<u16> = Vec::new();
+    if let Some(rel) = &ready {
+        let busy = UPDATING.load(Ordering::SeqCst);
+        let text = if busy { format!("Updating to build {}…", rel.build) } else { format!("Install update (build {})", rel.build) };
+        update_label = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let f = if busy { MF_STRING | MF_GRAYED } else { MF_STRING };
+        let _ = AppendMenuW(menu, f, MENU_UPDATE, PCWSTR(update_label.as_ptr()));
+    }
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, flags, MENU_TOGGLE, w!("Suggestions on"));
     let _ = AppendMenuW(menu, MF_STRING, MENU_CONFIG, w!("Open settings file"));
@@ -1313,8 +1447,10 @@ unsafe fn tray_menu(hwnd: HWND) {
     let _ = SetForegroundWindow(hwnd);
     let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, None);
     let _ = DestroyMenu(menu);
+    drop(update_label);
     match cmd.0 as usize {
         MENU_OPEN => system::open_settings(),
+        MENU_UPDATE => start_update(),
         MENU_TOGGLE => {
             ENABLED.store(!on, Ordering::SeqCst);
             hide();
