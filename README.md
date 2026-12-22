@@ -22,7 +22,7 @@
 - **Sounds like you:** an optional note about you, notes for single apps, and opt-in learning that stays encrypted on your PC.
 - **A model library in the app:** hand-picked small open models and a search of Hugging Face, with pause, resume and cancel for downloads.
 - **Private:** no account, no cloud, no tracking. Password boxes are skipped.
-- **Updates itself:** one click in the app downloads the new build and checks it against the published file.
+- **Updates itself:** Ghostwrite looks for a new build every few hours from the tray and shows a Windows notification once per build. Click it (or Install update in the tray menu) and it downloads, checks and installs the build. One click in the app does the same.
 
 ## The app
 
@@ -136,7 +136,7 @@ Tab ► types the next word(s) (SendInput) ► worker re-shows the rest at the n
 2. In the install window, choose whether you want a desktop icon and to start with Windows, then click **Install Ghostwrite**. It copies itself to `%LOCALAPPDATA%\Ghostwrite`, adds desktop and Start menu shortcuts, and appears in Windows Settings > Apps.
 3. Open Ghostwrite. If Ollama is missing, the Home page has a **Get Ollama** button; once Ollama runs, a **Download** button gets the model.
 
-To update, click **Update now** in the app when a new build is ready (General > Updates checks too). Builds 29 and older can't update themselves, so download the new Ghostwrite.exe once and double-click it: the same window says **Update Ghostwrite**. To uninstall, use Windows Settings > Apps > Ghostwrite, or General > Uninstall in the app.
+To update, click the **Ghostwrite build N is ready** notification, choose **Install update** in the tray menu, or click **Update now** in the app (General > Updates checks too, and has the switch for the background check). Builds 29 and older can't update themselves, so download the new Ghostwrite.exe once and double-click it: the same window says **Update Ghostwrite**. To uninstall, use Windows Settings > Apps > Ghostwrite, or General > Uninstall in the app.
 
 **The app window:** opens on first run, and whenever you click the tray icon or run ghostwrite.exe again. It has:
 - **Welcome:** five short steps on first open: what Ghostwrite does, how to take a suggestion, getting Ollama and the model, a few choices, and a first try

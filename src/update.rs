@@ -81,6 +81,35 @@ pub fn check() -> Result<Option<Release>, String> {
     Ok(if rel.build > current_build() { Some(rel) } else { None })
 }
 
+/// How often the tray copy looks for a new build.
+pub const BACKGROUND_EVERY_SECS: u64 = 4 * 60 * 60;
+/// The first background look, a little after Ghostwrite starts.
+pub const BACKGROUND_FIRST_SECS: u64 = 90;
+
+fn notified_path() -> PathBuf {
+    crate::config::config_path().with_file_name("update.json")
+}
+
+/// The newest build a notification was already shown for, so the same build
+/// is only announced once. Kept apart from config.json so an open app window
+/// saving its settings can't undo it.
+pub fn notified_build() -> u32 {
+    std::fs::read_to_string(notified_path())
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(t.trim_start_matches('\u{feff}')).ok())
+        .and_then(|v| v["notified_build"].as_u64())
+        .unwrap_or(0) as u32
+}
+
+pub fn set_notified_build(build: u32) {
+    let _ = std::fs::write(notified_path(), serde_json::json!({ "notified_build": build }).to_string());
+}
+
+/// Whether a background check that found `found` should show a notification.
+pub fn should_notify(found: u32, current: u32, notified: u32) -> bool {
+    found > current && found > notified
+}
+
 /// Checks the whole update path without installing anything: finds the newest
 /// release, downloads its exe and checks it against the published digest.
 /// Run as `ghostwrite.exe --update-selftest`; GitHub's build machine runs it.
@@ -141,4 +170,23 @@ pub fn install(path: &PathBuf) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|e| format!("couldn't start the new version: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_notify;
+
+    #[test]
+    fn notifies_once_per_new_build() {
+        // A newer build that hasn't been announced yet.
+        assert!(should_notify(41, 40, 0));
+        assert!(should_notify(41, 40, 40));
+        // Already announced: no second notification for the same build.
+        assert!(!should_notify(41, 40, 41));
+        // A later build after that one is announced again.
+        assert!(should_notify(42, 40, 41));
+        // Up to date, or a local build looking at an older release.
+        assert!(!should_notify(40, 40, 0));
+        assert!(!should_notify(39, 40, 0));
+    }
 }
