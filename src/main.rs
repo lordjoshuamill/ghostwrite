@@ -65,6 +65,8 @@ const WM_APP_HELD_BACK: u32 = WM_APP + 11;
 const JOB_SUGGEST: u8 = 0;
 const JOB_QUICK: u8 = 1;
 const JOB_SPELL: u8 = 2;
+/// Check that a typo fix showed up in the app.
+const JOB_FIX_CHECK: u8 = 3;
 
 const MENU_TOGGLE: usize = 100;
 const MENU_CONFIG: usize = 101;
@@ -124,6 +126,28 @@ static PENDING_FIX: Mutex<Option<Fix>> = Mutex::new(None);
 static LAST_FIX: Mutex<Option<Fix>> = Mutex::new(None);
 /// Words you put back with Backspace; not corrected again until Ghostwrite restarts.
 static KEEP_WORDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Apps that were recently slow to show text Ghostwrite typed, and when.
+/// Autocorrect waits in them: Backspacing and retyping in an app that is
+/// behind can mix the fix into the letters you type next.
+static SLOW_APPS: Mutex<Vec<(String, std::time::Instant)>> = Mutex::new(Vec::new());
+/// How long autocorrect waits in an app after it was slow.
+const SLOW_APP_PAUSE: std::time::Duration = std::time::Duration::from_secs(30);
+/// The fixed word (with the space or punctuation after it) that the app should show next.
+static FIX_CHECK: Mutex<Option<String>> = Mutex::new(None);
+
+fn mark_slow(process: &str) {
+    let mut v = SLOW_APPS.lock().unwrap();
+    v.retain(|(p, _)| p != process);
+    v.push((process.to_string(), std::time::Instant::now()));
+}
+
+fn recently_slow(process: &str) -> bool {
+    SLOW_APPS
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(p, at)| p == process && at.elapsed() < SLOW_APP_PAUSE)
+}
 
 /// Current overlay opacity, for the fade-in.
 static ALPHA: AtomicU64 = AtomicU64::new(255);
@@ -274,7 +298,7 @@ fn main() {
     let cfg = config::load();
     ENABLED.store(cfg.enabled, Ordering::SeqCst);
     CFG.set(RwLock::new(cfg.clone())).ok();
-    config::log("ghostwrite starting");
+    config::log(&format!("ghostwrite {} starting", system::version()));
     if first_run || opened_by_user {
         system::open_settings();
     }
@@ -376,13 +400,16 @@ fn worker(mut cfg: config::Config, rx: std::sync::mpsc::Receiver<(u64, u8)>) {
         while let Ok(j) = rx.try_recv() {
             jobs.push(j);
         }
+        if jobs.iter().any(|j| j.1 == JOB_FIX_CHECK) {
+            verify_fix(&reader);
+        }
         // A spelling check never gets skipped; of the rest, only the newest matters.
         if jobs.iter().any(|j| j.1 == JOB_SPELL) && crate::cfg().autocorrect {
             if let Some(sp) = &speller {
                 check_spelling(&reader, sp, &crate::cfg());
             }
         }
-        let Some(&(gen, mode)) = jobs.iter().rev().find(|j| j.1 != JOB_SPELL) else { continue };
+        let Some(&(gen, mode)) = jobs.iter().rev().find(|j| j.1 != JOB_SPELL && j.1 != JOB_FIX_CHECK) else { continue };
         let quick = mode == JOB_QUICK;
         if gen != GENERATION.load(Ordering::SeqCst) || !ENABLED.load(Ordering::SeqCst) {
             continue;
@@ -411,7 +438,13 @@ fn worker(mut cfg: config::Config, rx: std::sync::mpsc::Receiver<(u64, u8)>) {
         let mut info = match reader.read(cfg.context_chars) {
             Ok(i) => i,
             Err(why) => {
-                config::log(&format!("no suggestion: {why}"));
+                let why = why.to_string();
+                let web_app = ["whatsapp", "ms-teams", "olk.exe", "msedgewebview2"].iter().any(|a| why.contains(a));
+                if web_app && !system::web_apps_enabled() {
+                    config::log(&format!("no suggestion: {why} (the web-based apps switch in Apps is off)"));
+                } else {
+                    config::log(&format!("no suggestion: {why}"));
+                }
                 continue;
             }
         };
@@ -514,6 +547,10 @@ fn check_spelling(reader: &uia::Reader, sp: &spell::Speller, cfg: &config::Confi
         return;
     }
     let Some((word, tail)) = text::finished_word(&info.before) else { return };
+    if recently_slow(&info.process) {
+        config::log(&format!("autocorrect: skipped a fix, {} was slow to show typed text a moment ago", info.process));
+        return;
+    }
     if KEEP_WORDS.lock().unwrap().contains(&word.to_lowercase()) || sp.is_correct(&word) {
         return;
     }
@@ -522,12 +559,34 @@ fn check_spelling(reader: &uia::Reader, sp: &spell::Speller, cfg: &config::Confi
     post(WM_APP_CORRECT, 0);
 }
 
+/// Waits up to a second for the app to show a typo fix. If it doesn't, the
+/// app is behind, and fixes pause there for a while so a late fix can't mix
+/// with what you type next. Words typed after the fix don't matter here: the
+/// fixed word only has to appear near the end.
+fn verify_fix(reader: &uia::Reader) {
+    let Some(expected) = FIX_CHECK.lock().unwrap().take() else { return };
+    let mut process = String::new();
+    for _ in 0..34 {
+        if let Ok(info) = reader.read(120) {
+            if info.before.contains(&expected) {
+                return;
+            }
+            process = info.process;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    if !process.is_empty() {
+        config::log(&format!("autocorrect: {process} hadn't shown the fix after 1 s, so fixes pause there for 30 s"));
+        mark_slow(&process);
+    }
+}
+
 fn request_suggestion() {
     send_request(JOB_SUGGEST);
 }
 
 fn send_request(mode: u8) {
-    let gen = if mode == JOB_SPELL {
+    let gen = if mode == JOB_SPELL || mode == JOB_FIX_CHECK {
         GENERATION.load(Ordering::SeqCst)
     } else {
         GENERATION.fetch_add(1, Ordering::SeqCst) + 1
@@ -537,8 +596,8 @@ fn send_request(mode: u8) {
     }
 }
 
-/// Presses Backspace `n` times in the focused app.
-fn send_backspaces(n: usize) {
+/// Backspace presses, `n` of them, ready for SendInput.
+fn backspace_inputs(n: usize) -> Vec<INPUT> {
     let mut inputs: Vec<INPUT> = Vec::new();
     for _ in 0..n {
         for up in [false, true] {
@@ -556,18 +615,23 @@ fn send_backspaces(n: usize) {
             });
         }
     }
-    unsafe {
-        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-    }
+    inputs
 }
 
 /// Replaces `old` (just before the caret) with `new`, and tells the worker to
 /// expect the new text before it suggests again.
+///
+/// The Backspaces and the new text go to Windows in one batch. Sent as two,
+/// a key you pressed in between could land between them, and the fix would
+/// delete or mix in the wrong letters.
 fn retype(old: &str, new: &str) {
     *ACCEPTED.lock().unwrap() = new.to_string();
     ACCEPT_SEQ.fetch_add(1, Ordering::SeqCst);
-    send_backspaces(old.chars().count());
-    send_text(new);
+    let mut inputs = backspace_inputs(old.chars().count());
+    inputs.extend(text_inputs(new));
+    unsafe {
+        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
 }
 
 // ----------------------------------------------------------------- hooks ---
@@ -719,6 +783,14 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
 
 /// Types text into the focused app as Unicode keystrokes.
 fn send_text(text: &str) {
+    let inputs = text_inputs(text);
+    unsafe {
+        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+/// Unicode keystrokes for `text`, ready for SendInput.
+fn text_inputs(text: &str) -> Vec<INPUT> {
     let mut inputs: Vec<INPUT> = Vec::new();
     for unit in text.encode_utf16() {
         for up in [false, true] {
@@ -740,9 +812,14 @@ fn send_text(text: &str) {
             });
         }
     }
-    unsafe {
-        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-    }
+    inputs
+}
+
+/// True when a key you pressed has reached the hook but not yet been counted.
+/// The app already has that key, so a typo fix now would Backspace over it.
+unsafe fn key_waiting(hwnd: HWND) -> bool {
+    let mut msg = MSG::default();
+    PeekMessageW(&mut msg, hwnd, WM_APP_ACTIVITY, WM_APP_ACTIVITY, PM_NOREMOVE).as_bool()
 }
 
 fn hide() {
@@ -854,10 +931,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let fix = PENDING_FIX.lock().unwrap().take();
             // Only if nothing was typed since the check; otherwise the
             // Backspaces would land in the next word.
-            if let Some(fix) = fix.filter(|f| f.seq == KEY_SEQ.load(Ordering::SeqCst)) {
+            let fresh = |f: &Fix| f.seq == KEY_SEQ.load(Ordering::SeqCst) && !key_waiting(hwnd);
+            if let Some(fix) = fix.filter(|f| fresh(f)) {
                 hide();
                 retype(&format!("{}{}", fix.original, fix.tail), &format!("{}{}", fix.corrected, fix.tail));
                 config::log("autocorrect: fixed a typo");
+                *FIX_CHECK.lock().unwrap() = Some(format!("{}{}", fix.corrected, fix.tail));
+                send_request(JOB_FIX_CHECK);
                 *LAST_FIX.lock().unwrap() = Some(fix);
             }
             LRESULT(0)

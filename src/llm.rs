@@ -3,7 +3,7 @@
 
 use crate::config::Config;
 use serde_json::json;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 /// How long Ollama keeps the model in memory after the last suggestion.
@@ -17,6 +17,26 @@ const NUM_CTX: u32 = 2048;
 static TIMEOUTS: AtomicU32 = AtomicU32::new(0);
 /// True while the model is being reloaded after Ollama stopped answering.
 static RECOVERING: AtomicBool = AtomicBool::new(false);
+/// After Ollama answers with an error, nothing more is sent until this time
+/// (ms since 1970), so a broken model isn't asked again on every key press.
+static PAUSED_UNTIL: AtomicU64 = AtomicU64::new(0);
+const ERROR_PAUSE_MS: u64 = 10_000;
+
+fn epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Ollama's own reason from an error reply, like "model requires more system memory".
+fn ollama_reason(resp: ureq::Response) -> String {
+    let body = resp.into_string().unwrap_or_default();
+    serde_json::from_str::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| v["error"].as_str().map(str::to_string))
+        .unwrap_or_else(|| body.trim().chars().take(300).collect())
+}
 
 pub struct Llm {
     agent: ureq::Agent,
@@ -67,6 +87,16 @@ impl Llm {
                     ));
                     return;
                 }
+                Err(ureq::Error::Status(code, resp)) => {
+                    if attempt == 0 {
+                        crate::config::log(&format!(
+                            "Ollama couldn't load {} (error {code}): {}. Quitting Ollama from the tray and opening it again often fixes this.",
+                            self.cfg.model,
+                            ollama_reason(resp)
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_secs(5));
+                }
                 Err(e) => {
                     if attempt == 0 {
                         crate::config::log(&format!("waiting for Ollama at {} ({e})", self.cfg.ollama_url));
@@ -97,7 +127,7 @@ impl Llm {
     /// stream early tells Ollama to stop, which keeps slow PCs responsive.
     fn generate(&self, prompt: &str) -> Option<String> {
         use std::io::BufRead;
-        if RECOVERING.load(Ordering::SeqCst) {
+        if RECOVERING.load(Ordering::SeqCst) || epoch_ms() < PAUSED_UNTIL.load(Ordering::SeqCst) {
             return None;
         }
         let url = format!("{}/api/generate", self.cfg.ollama_url.trim_end_matches('/'));
@@ -125,6 +155,15 @@ impl Llm {
                     "model {} isn't downloaded in Ollama. Open Ghostwrite > Model to download it.",
                     self.cfg.model
                 ));
+                return None;
+            }
+            Err(ureq::Error::Status(code, resp)) => {
+                crate::config::log(&format!(
+                    "Ollama couldn't answer with {} (error {code}): {}. Ghostwrite waits 10 s before asking again. Quitting Ollama from the tray and opening it again often fixes this.",
+                    self.cfg.model,
+                    ollama_reason(resp)
+                ));
+                PAUSED_UNTIL.store(epoch_ms() + ERROR_PAUSE_MS, Ordering::SeqCst);
                 return None;
             }
             Err(e) => {

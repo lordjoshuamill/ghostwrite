@@ -210,22 +210,80 @@ pub fn log_path() -> PathBuf {
     config_path().with_file_name("ghostwrite.log")
 }
 
-/// Appends a timestamped line to %APPDATA%\Ghostwrite\ghostwrite.log.
-/// Only says what happened and why; never logs typed text.
-pub fn log(msg: &str) {
+/// The previous log file, kept when the current one grows past 1 MB.
+pub fn old_log_path() -> PathBuf {
+    config_path().with_file_name("ghostwrite.old.log")
+}
+
+/// The last line logged and how many times it came again since.
+static LAST_LINE: std::sync::Mutex<Option<(String, u32)>> = std::sync::Mutex::new(None);
+
+/// Today's date and the time on this PC, like "2026-12-22 01:44:23".
+pub fn stamp() -> String {
+    #[cfg(windows)]
+    {
+        let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        format!("{:02}:{:02}:{:02} UTC", (secs / 3600) % 24, (secs / 60) % 60, secs % 60)
+    }
+}
+
+fn write_line(line: &str) {
     use std::io::Write;
     let path = log_path();
-    // Keep the file small: start over past 1 MB.
+    // Keep the file small: past 1 MB it becomes ghostwrite.old.log and a new one starts.
     if std::fs::metadata(&path).map(|m| m.len() > 1_000_000).unwrap_or(false) {
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(old_log_path());
+        let _ = std::fs::rename(&path, old_log_path());
     }
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let (h, m, s) = ((secs / 3600) % 24, (secs / 60) % 60, secs % 60);
-    let msg = format!("{h:02}:{m:02}:{s:02} UTC  {msg}");
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(f, "{msg}");
+        let _ = writeln!(f, "{line}");
     }
+}
+
+/// Appends a dated line to %APPDATA%\Ghostwrite\ghostwrite.log.
+/// Only says what happened and why; never logs typed text. The same line
+/// coming again and again is written once, with a count after it.
+pub fn log(msg: &str) {
+    let mut last = LAST_LINE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((prev, n)) = last.as_mut() {
+        if prev == msg {
+            *n += 1;
+            if *n >= 100 {
+                write_line(&format!("{}  ...the same again {} times", stamp(), *n));
+                *n = 0;
+            }
+            return;
+        }
+        if *n > 0 {
+            write_line(&format!("{}  ...the same again {} times", stamp(), *n));
+        }
+    }
+    *last = Some((msg.to_string(), 0));
+    write_line(&format!("{}  {msg}", stamp()));
+}
+
+/// The newest `lines` lines of the log, oldest first.
+pub fn recent_log(lines: usize) -> String {
+    let text = std::fs::read_to_string(log_path()).unwrap_or_default();
+    let all: Vec<&str> = text.lines().collect();
+    all[all.len().saturating_sub(lines)..].join("\r\n")
+}
+
+/// Empties the log, keeping nothing.
+pub fn clear_log() {
+    *LAST_LINE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let _ = std::fs::remove_file(old_log_path());
+    let _ = std::fs::write(log_path(), "");
+    log("log cleared");
 }

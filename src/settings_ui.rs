@@ -180,6 +180,12 @@ struct App {
     confirm_forget: bool,
     web_apps: bool,
     web_apps_changed: bool,
+    /// The log viewer on the General page: open or not, its text, when it was read.
+    log_open: bool,
+    log_text: String,
+    log_read_at: Option<Instant>,
+    /// When Copy was last pressed, to say "Copied" for a moment.
+    log_copied: Option<Instant>,
     update: UpdateState,
     /// When the page last changed, for its fade-in.
     page_since: Instant,
@@ -260,6 +266,10 @@ impl App {
             confirm_forget: false,
             web_apps: system::web_apps_enabled(),
             web_apps_changed: false,
+            log_open: false,
+            log_text: String::new(),
+            log_read_at: None,
+            log_copied: None,
             update: UpdateState::Idle,
             page_since: Instant::now(),
             opened_at: Instant::now(),
@@ -1480,6 +1490,45 @@ impl App {
         });
     }
 
+    /// The newest lines of the log, newest at the bottom, read again every two seconds.
+    fn log_viewer(&mut self, ui: &mut egui::Ui) {
+        let p = pal();
+        if self.log_read_at.is_none_or(|t| t.elapsed().as_secs_f32() > 2.0) {
+            self.log_text = config::recent_log(300).replace("\r\n", "\n");
+            self.log_read_at = Some(Instant::now());
+        }
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs(2));
+        divider(ui);
+        ui.add_space(8.0);
+        let text = if self.log_text.trim().is_empty() { "Nothing logged yet." } else { self.log_text.as_str() };
+        egui::ScrollArea::vertical()
+            .id_salt("log-viewer")
+            .max_height(260.0)
+            .stick_to_bottom(true)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.add(
+                    egui::Label::new(RichText::new(text).monospace().size(11.5).color(p.text))
+                        .wrap()
+                        .selectable(true),
+                );
+            });
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label(small_muted("Shows the newest 300 lines. Copy takes the newest 600."));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if secondary(ui, "Clear").clicked() {
+                    config::clear_log();
+                    self.log_read_at = None;
+                }
+                if secondary(ui, "Open the whole file").clicked() {
+                    system::open_in_notepad(&config::log_path());
+                }
+            });
+        });
+        ui.add_space(8.0);
+    }
+
     fn about(&mut self, ui: &mut egui::Ui) {
         page_header(ui, "General", "");
         group(ui, |ui| {
@@ -1570,11 +1619,29 @@ impl App {
 
         section(ui, "Help");
         group(ui, |ui| {
-            row_icon(ui, Icon::Lines, "Log file", "Says why a suggestion did or didn't appear. It never records what you type.", |ui| {
-                if secondary(ui, "Open").clicked() {
-                    system::open_in_notepad(&config::log_path());
+            let mut copy = false;
+            let mut toggle = false;
+            let copied = self.log_copied.is_some_and(|t| t.elapsed().as_secs_f32() < 2.0);
+            row_icon(ui, Icon::Lines, "Log", "Says why a suggestion did or didn't appear, with the date and time. It never records what you type.", |ui| {
+                if secondary(ui, if self.log_open { "Hide" } else { "Show" }).clicked() {
+                    toggle = true;
+                }
+                if secondary(ui, if copied { "Copied" } else { "Copy" }).clicked() {
+                    copy = true;
                 }
             });
+            if toggle {
+                self.log_open = !self.log_open;
+                self.log_read_at = None;
+            }
+            if copy {
+                // The newest 600 lines: enough to see what went wrong, small enough to paste in a chat.
+                ui.ctx().copy_text(config::recent_log(600));
+                self.log_copied = Some(Instant::now());
+            }
+            if self.log_open {
+                self.log_viewer(ui);
+            }
             divider(ui);
             row_icon(ui, Icon::Sliders, "Settings file", "Everything on these pages, as a file you can edit.", |ui| {
                 if secondary(ui, "Open").clicked() {
