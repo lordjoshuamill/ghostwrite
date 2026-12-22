@@ -65,6 +65,8 @@ const WM_APP_HELD_BACK: u32 = WM_APP + 11;
 const JOB_SUGGEST: u8 = 0;
 const JOB_QUICK: u8 = 1;
 const JOB_SPELL: u8 = 2;
+/// Check that a typo fix showed up in the app.
+const JOB_FIX_CHECK: u8 = 3;
 
 const MENU_TOGGLE: usize = 100;
 const MENU_CONFIG: usize = 101;
@@ -129,7 +131,9 @@ static KEEP_WORDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// behind can mix the fix into the letters you type next.
 static SLOW_APPS: Mutex<Vec<(String, std::time::Instant)>> = Mutex::new(Vec::new());
 /// How long autocorrect waits in an app after it was slow.
-const SLOW_APP_PAUSE: std::time::Duration = std::time::Duration::from_secs(120);
+const SLOW_APP_PAUSE: std::time::Duration = std::time::Duration::from_secs(30);
+/// The fixed word (with the space or punctuation after it) that the app should show next.
+static FIX_CHECK: Mutex<Option<String>> = Mutex::new(None);
 
 fn mark_slow(process: &str) {
     let mut v = SLOW_APPS.lock().unwrap();
@@ -396,13 +400,16 @@ fn worker(mut cfg: config::Config, rx: std::sync::mpsc::Receiver<(u64, u8)>) {
         while let Ok(j) = rx.try_recv() {
             jobs.push(j);
         }
+        if jobs.iter().any(|j| j.1 == JOB_FIX_CHECK) {
+            verify_fix(&reader);
+        }
         // A spelling check never gets skipped; of the rest, only the newest matters.
         if jobs.iter().any(|j| j.1 == JOB_SPELL) && crate::cfg().autocorrect {
             if let Some(sp) = &speller {
                 check_spelling(&reader, sp, &crate::cfg());
             }
         }
-        let Some(&(gen, mode)) = jobs.iter().rev().find(|j| j.1 != JOB_SPELL) else { continue };
+        let Some(&(gen, mode)) = jobs.iter().rev().find(|j| j.1 != JOB_SPELL && j.1 != JOB_FIX_CHECK) else { continue };
         let quick = mode == JOB_QUICK;
         if gen != GENERATION.load(Ordering::SeqCst) || !ENABLED.load(Ordering::SeqCst) {
             continue;
@@ -461,7 +468,6 @@ fn worker(mut cfg: config::Config, rx: std::sync::mpsc::Receiver<(u64, u8)>) {
             }
             if !caught_up {
                 config::log(&format!("no suggestion: the app hadn't shown the accepted words yet ({})", info.process));
-                mark_slow(&info.process);
                 last_ctx.clear();
                 last_sugg.clear();
                 continue;
@@ -553,12 +559,34 @@ fn check_spelling(reader: &uia::Reader, sp: &spell::Speller, cfg: &config::Confi
     post(WM_APP_CORRECT, 0);
 }
 
+/// Waits up to a second for the app to show a typo fix. If it doesn't, the
+/// app is behind, and fixes pause there for a while so a late fix can't mix
+/// with what you type next. Words typed after the fix don't matter here: the
+/// fixed word only has to appear near the end.
+fn verify_fix(reader: &uia::Reader) {
+    let Some(expected) = FIX_CHECK.lock().unwrap().take() else { return };
+    let mut process = String::new();
+    for _ in 0..34 {
+        if let Ok(info) = reader.read(120) {
+            if info.before.contains(&expected) {
+                return;
+            }
+            process = info.process;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    if !process.is_empty() {
+        config::log(&format!("autocorrect: {process} hadn't shown the fix after 1 s, so fixes pause there for 30 s"));
+        mark_slow(&process);
+    }
+}
+
 fn request_suggestion() {
     send_request(JOB_SUGGEST);
 }
 
 fn send_request(mode: u8) {
-    let gen = if mode == JOB_SPELL {
+    let gen = if mode == JOB_SPELL || mode == JOB_FIX_CHECK {
         GENERATION.load(Ordering::SeqCst)
     } else {
         GENERATION.fetch_add(1, Ordering::SeqCst) + 1
@@ -908,6 +936,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 hide();
                 retype(&format!("{}{}", fix.original, fix.tail), &format!("{}{}", fix.corrected, fix.tail));
                 config::log("autocorrect: fixed a typo");
+                *FIX_CHECK.lock().unwrap() = Some(format!("{}{}", fix.corrected, fix.tail));
+                send_request(JOB_FIX_CHECK);
                 *LAST_FIX.lock().unwrap() = Some(fix);
             }
             LRESULT(0)
